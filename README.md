@@ -9,7 +9,7 @@ AI multi-agent interface for WeChat Web, using WebHelm-managed Chrome.
 - src/wechat-bro.js keeps the AngularJS message hooks and delivers events through Runtime.addBinding.
 - src/cli.js preserves the existing WebSocket protocol on port 9231.
 - src/orchestrator.js preserves contact-specific Agents, routing, memory and escalation.
-- The Session heartbeats every 45 seconds and remains leased while the daemon runs. On exit, the dedicated WeChat Group and its Session leases are destroyed (other Groups remain intact).
+- The Session heartbeats every 45 seconds and remains leased while the daemon runs. On WebHelm versions supporting restart policy, the dedicated WeChat Workspace opts out of blocking Runtime upgrades. The Session is still registered; a restart may interrupt page operations, and the daemon reacquires the Session and revalidates authentication. On exit, the dedicated WeChat Group and its Session leases are destroyed (other Groups remain intact).
 
 There is no Puppeteer dependency, separate Chrome process, login-cookie export, or custom browser pool.
 

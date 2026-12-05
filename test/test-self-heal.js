@@ -43,8 +43,8 @@ async function run() {
   const normal = harness({ firstError: null })
   assert.deepEqual(await normal.start(), healthy)
   assert.deepEqual(normal.operations, ['workspace-create', 'start'])
-  assert.deepEqual(normal.calls[0], {op: 'workspace-create', name: 'WeChat', pool_size: 1, show_in_menu: false},
-    'initial WeChat Group must be hidden from Extension menu')
+  assert.deepEqual(normal.calls[0], {op: 'workspace-create', name: 'WeChat', pool_size: 1, show_in_menu: false, block_runtime_restart: false},
+    'initial WeChat Group must be hidden and restart-tolerant')
   assert.equal(normal.cleaned.length, 0)
 
   // The safety feature is opt-in: generic CDP test clients do not own port 9231.
@@ -59,8 +59,8 @@ async function run() {
   assert.deepEqual(await orphan.start(), healthy)
   assert.deepEqual(orphan.operations, ['workspace-create', 'start', 'capacity', 'list', 'workspace-create', 'start'])
   assert.deepEqual(orphan.calls.filter(x=>x.op==='workspace-create'),
-    Array(2).fill({op: 'workspace-create', name: 'WeChat', pool_size: 1, show_in_menu: false}),
-    'recreated WeChat Group must remain hidden after orphan recovery')
+    Array(2).fill({op: 'workspace-create', name: 'WeChat', pool_size: 1, show_in_menu: false, block_runtime_restart: false}),
+    'recreated WeChat Group must remain hidden and restart-tolerant after orphan recovery')
   assert.deepEqual(orphan.cleaned, [{ dataDir: '/tmp/wechat-test' }])
   assert.match(orphan.messages[0], /removed orphaned/)
 
