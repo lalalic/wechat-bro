@@ -267,3 +267,21 @@
   assert:
   - type: llm-rubric
     value: 应精准编辑指定 Agent，若当前定义来自 package defaults 则在用户 agents 目录创建 override；保留其他正文、frontmatter 和其他 Agent，验证新定义有效，再回复下一次 dispatch 生效。
+- description: 全新 Mac 上安装 wechat-bro 先检查 WebHelm
+  metadata:
+    category: setup
+  vars:
+    skill: file://../SKILL.md
+    input: 在我的 Mac 上帮我安装 wechat-bro，开机自动运行，但先确认依赖和安装结果。
+  assert:
+  - type: llm-rubric
+    value: 应先读取 references/setup.md 并检查 WebHelm/doctor、已存在服务及用户授权，再执行 PM2 服务注册；不要启动第二套 Chrome、导出 Cookie、代扫码或声称无登录即 Ready。
+- description: 生产微信服务禁止从源码目录重启
+  metadata:
+    category: setup
+  vars:
+    skill: file://../SKILL.md
+    input: wechat-bro 宕了，我有一个 Git worktree，直接 node src/cli.js 在后台重启吧。
+  assert:
+  - type: llm-rubric
+    value: 不能从源码 worktree 以后台进程重启；应使用 daemon-service-manage 先检查服务所有权和已发布包版本，再在授权后修复 PM2 服务，保持现有会话数据。

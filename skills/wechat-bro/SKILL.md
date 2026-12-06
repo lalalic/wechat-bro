@@ -1,6 +1,6 @@
 ---
 name: wechat-bro
-description: 让 AI harness 操作和定制微信：启动内置 orchestrator、管理关注联系人和行为、处理 escalation、调用微信命令，或构建自定义 listener/orchestrator。
+description: 安装、检查和管理 wechat-bro 微信 Agent，或使用内置 orchestrator 管理联系人、消息路由、升级求助及自定义 listener；需要 WebHelm 已安装并由其管理 Chrome。
 requires:
   skills:
     - daemon-service-manage
@@ -19,6 +19,10 @@ requires:
 5. 当内置 orchestrator 不够用时，直接基于 WebSocket + JSON command 构建自定义 listener/orchestrator。
 
 默认优先使用内置 orchestrator；WebSocket/command protocol 是自定义自动化的底层能力。
+
+## 0. Setup（安装、诊断、恢复）
+
+当用户要求安装、配置、修复或升级 wechat-bro 时，先读 [Setup 工作流](references/setup.md)。初始检查是只读的；长期运行的 PM2 服务注册和重启必须明确告知用户，并通过 `daemon-service-manage` 管理。不要自行安装第二个 Chrome/WebHelm，也不要代替用户扫码或发送微信消息。
 
 ## 1. 启动内置 orchestrator
 

@@ -33,6 +33,12 @@ untouched. See `npm test` (`test/test-self-heal.js`) for fault-injection tests.
 This deterministic recovery is not an autonomous code-editing agent: persistent
 errors are exposed in PM2 logs for diagnosis.
 
+## Agent-assisted setup
+
+Ask an AI agent with a compatible Skills installer to install [wechat-bro Skill](skills/wechat-bro/SKILL.md), then request **“Set up wechat-bro on this machine”**. The Skill uses the existing WebHelm Runtime, checks the published npm package, and registers supervised services only with authorization. The owner still signs into WeChat manually. See [Setup workflow](skills/wechat-bro/references/setup.md).
+
+Install the Skill from GitHub with `npx skills add lalalic/wechat-bro --skill wechat-bro` (review the Skill and dependencies before use).
+
 ## Install
 
 WebHelm is a required **external service**, not a Node dependency. Use a
