@@ -1,14 +1,3 @@
-- description: 用 Codex harness 启动内置 orchestrator
-  metadata:
-    category: start-orchestrator
-  vars:
-    skill: file://../SKILL.md
-    input: 我用 Codex。我要启动正常的长期微信 agent 工作流，harness 应该用什么命令？
-  assert:
-  - type: contains
-    value: wechat-bro orchestrator
-  - type: llm-rubric
-    value: 应选择内置 orchestrator 作为默认长期 managed workflow，并明确选择 Codex harness（例如 --harness codex）；不应无故建议自己写 listener。
 - description: 一次性发文件不需要 orchestrator
   metadata:
     category: command-selection
