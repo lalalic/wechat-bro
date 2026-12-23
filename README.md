@@ -7,35 +7,68 @@ AI multi-agent interface for WeChat Web, using WebHelm-managed Chrome.
 - WebHelm owns Chrome, the persistent profile, the WeChat Tab Group, and one leased Session.
 - src/cdp.js uses the existing ws dependency to connect to the leased page over CDP.
 - src/wechat-bro.js keeps the AngularJS message hooks and delivers events through Runtime.addBinding.
+- src/account.js maps one WeChat account to one WebHelm Profile, data directory and port.
 - src/cli.js preserves the existing WebSocket protocol on port 9231.
 - src/orchestrator.js preserves contact-specific Agents, routing, memory and escalation.
 - The Session heartbeats every 45 seconds and remains leased while the daemon runs. On WebHelm versions supporting restart policy, the dedicated WeChat Workspace opts out of blocking Runtime upgrades. The Session is still registered; a restart may interrupt page operations, and the daemon reacquires the Session and revalidates authentication. On exit, the dedicated WeChat Group and its Session leases are destroyed (other Groups remain intact).
 
 There is no Puppeteer dependency, separate Chrome process, login-cookie export, or custom browser pool.
 
-## Self-healing / service ownership
+## One service per WeChat account
 
-Register `wechat-bro/daemon` and `wechat-bro/orchestrator` with
-`node skills/wechat-bro/bin/services.mjs setup` and monitor them via
-`node skills/wechat-bro/bin/services.mjs status` (PM2). PM2 restarts crashed
-processes; the orchestrator reconnects instead of spawning a competing daemon
-when PM2 owns it. Standalone orchestrators can still spawn their own child.
+`wechat-bro start` runs the WeChat connection and the AI orchestrator in one
+process. Register it with PM2 through
+`node skills/wechat-bro/bin/services.mjs setup`; the service is named
+`wechat-bro/<profile>` (`wechat-bro/default` for the normal account).
 
-On startup, the daemon reclaims a previous recorded Session when safe. If
-WebHelm reports **WeChat pool exhausted at size 1**, and its capacity shows
-one leased tab but **no live WeChat Session**, the daemon deletes **only** its
-app-owned WeChat Tab Group and retries allocation **once**. It never deletes a
-group with a registered live Session and does not reset on unrelated errors.
-If a page-recovery attempt exhausts retries, a subsequent lifecycle health tick
-tries again without touching authenticated or login-required sessions.
-WeChat login/profile data, other WebHelm groups and contact sessions remain
-untouched. See `npm test` (`test/test-self-heal.js`) for fault-injection tests.
-This deterministic recovery is not an autonomous code-editing agent: persistent
-errors are exposed in PM2 logs for diagnosis.
+Upgrading from the older `wechat-bro/daemon` + `wechat-bro/orchestrator` pair:
+`services.mjs setup --replace-legacy`. The pair is removed only after the new
+service is healthy, and is started again if it is not. `--daemon` and
+`orchestrator` still work separately for custom setups.
+
+## Multiple WeChat accounts
+
+Each account uses its own existing WebHelm Profile, so logins never mix.
+Create the Profile in the WebHelm Extension (Advance > Profiles), then:
+
+```bash
+node skills/wechat-bro/bin/services.mjs setup --profile work
+wechat-bro barcode --profile work      # sign in to the second account
+wechat-bro status --profile work
+```
+
+| | default | `--profile work` |
+|---|---|---|
+| Chrome and login | default WebHelm Profile | WebHelm Profile `work` |
+| Agents, rules, memory, contacts | `~/.wechat-bro` | `~/.wechat-bro/profiles/work` |
+| Port | 9231 | next free from 9232, then fixed |
+| PM2 service | `wechat-bro/default` | `wechat-bro/work` |
+
+Put `--profile NAME` on any command. Without it, commands use `default`. AI
+workers are pinned to the account that received the message. wechat-bro starts
+a stopped Profile but never creates one.
+
+## Local access only
+
+The WebSocket can read chats and send messages as you, so it listens on
+127.0.0.1 only and refuses connections from web pages (any `Origin` header).
+Other programs on the same computer can still use it.
+
+## Recovery
+
+When the connection to the tab drops but WebHelm still holds the Session,
+wechat-bro reattaches to the same tab without reloading it, and collects the
+messages that arrived meanwhile. It replaces the tab only when the Session is
+gone, the tab was closed or left WeChat, or the page crashed.
+
+On startup it reclaims its own previous Session when safe. If WebHelm reports
+**WeChat pool exhausted at size 1** with one leased tab but **no live WeChat
+Session**, it deletes only its own WeChat Tab Group and retries once. Login
+data, other groups and contact sessions are untouched.
 
 ## Agent-assisted setup
 
-Ask an AI agent with a compatible Skills installer to install [wechat-bro Skill](skills/wechat-bro/SKILL.md), then request **“Set up wechat-bro on this machine”**. The Skill uses the existing WebHelm Runtime, checks the published npm package, and registers supervised services only with authorization. The owner still signs into WeChat manually. See [Setup workflow](skills/wechat-bro/references/setup.md).
+Ask an AI agent with a compatible Skills installer to install [wechat-bro Skill](skills/wechat-bro/SKILL.md), then request **“Set up wechat-bro on this machine”**. The Skill uses the existing WebHelm Runtime, checks the published npm package, and registers the supervised service only with authorization. The owner still signs into WeChat manually. See [Setup workflow](skills/wechat-bro/references/setup.md).
 
 Install the Skill from GitHub with `npx skills add lalalic/wechat-bro --skill wechat-bro` (review the Skill and dependencies before use).
 
@@ -63,10 +96,10 @@ WEBHELM_CDP_ENDPOINT must match its managed Chrome.
 ## Quick start
 
 ```bash
-wechat-bro --daemon     # start with managed WeChat tab, without signing in
-wechat-bro --headed     # bring that tab forward when launching the daemon
-wechat-bro barcode      # inspect current login QR only when requested
-wechat-bro orchestrator --harness codex
+wechat-bro start --harness codex   # everything for one account, one process
+wechat-bro barcode                 # show the login QR code when needed
+wechat-bro status
+wechat-bro --daemon                # WeChat connection only, no AI
 ```
 
 Without an authenticated WeChat account, the daemon stays alive and commands
@@ -74,7 +107,7 @@ requiring login return login_required. It does not automatically open QR links o
 attempt to sign in. After manual sign-in, the existing orchestrator takes over.
 
 For custom clients, use the unchanged WebSocket interface:
-`ws://localhost:9231`.
+`ws://127.0.0.1:9231` (same computer only).
 
 ## Management inside WeChat Web
 

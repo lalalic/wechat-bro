@@ -73,7 +73,13 @@ function create(opts = {}) {
     return previous.then(() => dispatch(cmd, args)).finally(release)
   }
 
-  const server = new WebSocket.Server({ port })
+  // This socket can read chats and send as the owner. Local processes only,
+  // and never a web page: browsers always send Origin, our clients never do.
+  const server = new WebSocket.Server({
+    port,
+    host: '127.0.0.1',
+    verifyClient: ({ req }) => !req.headers.origin,
+  })
 
   server.on('connection', (ws, req) => {
     const clientId = makeId()
@@ -206,7 +212,7 @@ function create(opts = {}) {
   })
 
   server.on('listening', () => {
-    wsLog(`WebSocket server listening on ws://localhost:${port}`)
+    wsLog(`WebSocket server listening on ws://127.0.0.1:${port}`)
     _resolveReady()
   })
 

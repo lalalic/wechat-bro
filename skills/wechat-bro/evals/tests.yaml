@@ -28,7 +28,7 @@
     input: 我要自己写 Node.js 服务监听 Alice 的消息并触发公司内部 workflow，不想用内置 routing/session model。
   assert:
   - type: contains
-    value: ws://localhost:9231
+    value: ws://127.0.0.1:9231
   - type: llm-rubric
     value: 应该建议直接使用 WebSocket listener/orchestrator，监听事件、过滤 Alice，再调用自定义逻辑。
 - description: 关注 Alice 默认 maintainer

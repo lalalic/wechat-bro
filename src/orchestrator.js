@@ -64,6 +64,7 @@ const os = require('os')
 const { spawn } = require('child_process')
 const WebSocket = require('ws')
 const { CodexResidentAdapter } = require('./codex-resident')
+const { currentProfile } = require('./account')
 const WECHAT_BRO_VERSION = require('../package.json').version
 
 const DATA_DIR = process.env.WECHAT_BRO_DATA_DIR || path.join(os.homedir(), '.wechat-bro')
@@ -453,7 +454,9 @@ function shellQuote(s) {
 function ensureWorkerCli() {
   const dir = path.join(DATA_DIR, '.bin')
   const launcher = path.join(dir, 'wechat-bro')
-  const content = '#!/bin/sh\nexec ' + shellQuote(process.execPath) + ' ' + shellQuote(CLI) + ' "$@"\n'
+  // Pin the account too: a worker for one WeChat must never send from another.
+  const content = '#!/bin/sh\nexec ' + shellQuote(process.execPath) + ' ' + shellQuote(CLI) +
+    ' --profile ' + shellQuote(currentProfile()) + ' "$@"\n'
   fs.mkdirSync(dir, { recursive: true })
   let current = null
   try { current = fs.readFileSync(launcher, 'utf8') } catch {}
@@ -467,6 +470,8 @@ function ensureWorkerCli() {
 }
 
 const WORKER_CLI_CONTRACT =
+  (currentProfile() === 'default' ? '' :
+    `This task belongs to WeChat account "${currentProfile()}". Its data directory is ${DATA_DIR}; wherever instructions mention ~/.wechat-bro, use that directory instead and never read or write another account's data. `) +
   'Use the local wechat-bro executable on PATH for WeChat commands; NEVER use npx wechat-bro or fetch a published npm version. Verify JSON: ok:true with data:true or data.sent:true means successful dispatch; ok:false, data:false, timeout, or data.sent:false is a failure. Only report addressed after a successful outbound action. On failed or uncertain sends, report status failed with concise error; do not blindly retry.'
 
 /** Built-in harness templates, one per supported CLI, expressed as shell
@@ -1134,7 +1139,7 @@ async function isRoomContact(ws, cache, name) {
  *  `onClose` fires once when the socket drops. */
 function connect(port, { onEvent, onClose }) {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(`ws://localhost:${port}`)
+    const ws = new WebSocket(`ws://127.0.0.1:${port}`)
     let open = false
     const t = setTimeout(() => { ws.terminate(); reject(new Error(`no daemon on port ${port}`)) }, 3000)
     ws.on('open', () => {
@@ -1144,7 +1149,8 @@ function connect(port, { onEvent, onClose }) {
         let msg
         try { msg = JSON.parse(raw.toString()) } catch { return }
         if (msg.id || !msg.event) return // command responses are not events
-        try { onEvent(msg) } catch (e) { log('event handler error:', e.message) }
+        // onEvent is async: an unhandled rejection would kill the shared process.
+        Promise.resolve().then(() => onEvent(msg)).catch(e => log('event handler error:', e.message))
       })
       ws.on('close', () => onClose())
       ws.on('error', () => {})
@@ -1163,7 +1169,9 @@ function flagValue(argv, flag) {
   return i !== -1 && i + 1 < argv.length ? argv[i + 1] : null
 }
 
-async function runOrchestrator({ port = 9231 } = {}) {
+/** embedded: runs inside the daemon process (`wechat-bro start`), which then
+ *  owns signals, exit and the daemon itself. */
+async function runOrchestrator({ port = 9231, embedded = false } = {}) {
   const argv = process.argv.slice(2)
   process.env.PATH = ensureWorkerCli() + path.delimiter + (process.env.PATH || '')
   const cliHarness = flagValue(argv, '--harness')
@@ -1483,7 +1491,7 @@ async function runOrchestrator({ port = 9231 } = {}) {
       onResidentOff: context => dispatch && dispatch.teardownResident(context),
       onUnwatch: context => dispatch && dispatch.teardownResident(context),
     })
-    log(`connected to ws://localhost:${port} — watching`)
+    log(`connected to ws://127.0.0.1:${port} — watching`)
   }
 
   // Daemon lifecycle: adopt a running daemon, or spawn one as OUR child —
@@ -1492,7 +1500,7 @@ async function runOrchestrator({ port = 9231 } = {}) {
   // orchestrators leave daemon ownership to the separately registered service.
   // WECHAT_BRO_NO_DAEMON_SPAWN=1 explicitly disables child spawning in tests.
   let daemonChild = null
-  const noSpawn = !maySpawnDaemonChild()
+  const noSpawn = embedded || !maySpawnDaemonChild()
   const spawnDaemonChild = () => {
     fs.mkdirSync(DATA_DIR, { recursive: true })
     const fd = fs.openSync(path.join(DATA_DIR, 'daemon.log'), 'a')
@@ -1519,7 +1527,7 @@ async function runOrchestrator({ port = 9231 } = {}) {
   // Connect once, then keep retrying forever — (re)spawning our daemon child
   // whenever nothing is listening.
   const connectLoop = async () => {
-    for (let attempt = 0; ; attempt++) {
+    for (let attempt = 0; !closed; attempt++) {
       try { await start(); return } catch (e) {
         if (attempt === 0) log(`daemon not reachable on port ${port} —`, noSpawn ? 'retrying every 5s' : 'spawning one as our child')
         await ensureDaemon()
@@ -1528,15 +1536,20 @@ async function runOrchestrator({ port = 9231 } = {}) {
     }
   }
 
-  const shutdown = () => {
+  const stop = () => {
     closed = true
     wakes.stop()
     try { ws && ws.close() } catch {}
+  }
+  const shutdown = () => {
+    stop()
     if (daemonChild) { try { daemonChild.kill('SIGTERM') } catch {} }
     process.exit(0)
   }
-  process.on('SIGINT', shutdown)
-  process.on('SIGTERM', shutdown)
+  if (!embedded) {
+    process.on('SIGINT', shutdown)
+    process.on('SIGTERM', shutdown)
+  }
 
   if (daemonFlag && !noSpawn) spawnDaemonChild()
   for (const entry of wakes.list()) {
@@ -1544,6 +1557,7 @@ async function runOrchestrator({ port = 9231 } = {}) {
   }
   wakes.start() // recover persisted wakeups (future → reschedule, overdue → run once)
   await connectLoop()
+  if (embedded) return { stop }
   log('running — Ctrl-C to stop')
   setInterval(() => {}, 1 << 30) // keep the event loop alive
 }

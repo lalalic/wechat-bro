@@ -12,7 +12,7 @@ requires:
 
 当 AI harness 需要使用微信时，优先使用本 skill。核心能力有 5 个：
 
-1. 从 harness 启动并运行内置 `wechat-bro orchestrator`。
+1. 用 `wechat-bro start` 运行一个或多个微信账号。
 2. 让账号主人通过 `filehelper` 管理 watch list、watch mode、联系人/全局 rules 和长期 memory；修改后下一次 dispatch 立即生效，无需重启。
 3. 正确执行 contact agent → orchestrator → 账号主人 → 原 contact session 的 escalation 流程。
 4. 根据具体目的选择正确的 `wechat-bro` command。
@@ -24,37 +24,30 @@ requires:
 
 当用户要求安装、配置、修复或升级 wechat-bro 时，先读 [Setup 工作流](references/setup.md)。初始检查是只读的；长期运行的 PM2 服务注册和重启必须明确告知用户，并通过 `daemon-service-manage` 管理。不要自行安装第二个 Chrome/WebHelm，也不要代替用户扫码或发送微信消息。
 
-## 1. 启动内置 orchestrator
+## 1. 启动（一个账号一个进程）
 
-普通的长期微信 agent 场景，直接启动：
-
-```bash
-npx wechat-bro orchestrator --harness <current-session-harness>
-```
-
-优先复用当前 AI session 使用的 harness；例如当前 session 是 Codex 时使用
-`--harness codex`。只有无法确定当前 harness 时才省略该参数并使用 `pi` 默认值。
-
-orchestrator 会：
-
-- 连接已有 `wechat-bro` daemon；没有时按需启动 child process；
-- 通过 `filehelper` 与账号主人沟通；
-- 每条新消息到来时重新加载 agent markdown；
-- 从 agent frontmatter 生成 watch list；
-- 将被关注的聊天 dispatch 到各自独立、可续跑的 contact session；
-- 将失败和 escalation 通过 `filehelper` 报给主人。
-
-常用参数：
+长期运行用 Setup 注册的服务；前台临时运行：
 
 ```bash
-npx wechat-bro orchestrator --harness codex
-npx wechat-bro orchestrator --harness claude
-npx wechat-bro orchestrator --harness copilot
-npx wechat-bro orchestrator --harness pi
-npx wechat-bro orchestrator --port 9231
+npx wechat-bro start --harness <current-session-harness>
 ```
 
-`--harness` 会覆盖所有 agent 的配置。也可以在 agent frontmatter 的 `harness:` 中提供 custom shell template；若未指定且当前 session harness 不可用，`pi` 是默认 fallback。
+`start` 在同一进程内运行微信连接（daemon）和 orchestrator。优先复用当前 session 的 harness（`codex` / `claude` / `copilot` / `pi`）；`--harness` 覆盖所有 agent 的配置，省略时使用 agent frontmatter，未指定则为 `pi`。
+
+运行后会：通过 `filehelper` 与主人沟通；每条消息重新加载 agent markdown 和 watch list；把被关注的聊天交给各自独立、可续跑的 session；失败和 escalation 报给主人。
+
+### 多个微信账号
+
+每个微信账号对应一个**已存在**的 WebHelm Profile，登录、数据、端口和服务完全隔离。所有命令都接受 `--profile <name>`，省略即 `default`：
+
+```bash
+npx wechat-bro status --profile work
+npx wechat-bro watch "Alice" --profile work
+```
+
+- 命名账号的数据目录是 `~/.wechat-bro/profiles/<name>/`；本文档中的 `~/.wechat-bro/` 对该账号均指此目录。
+- Profile 只能由用户在 WebHelm Extension 的 Advance → Profiles 创建；缺失时告知用户，不要代建。
+- 用户有多个账号而未说明用哪个发送时，先确认，不要猜。
 
 ### Harness dispatch contract
 
@@ -318,10 +311,10 @@ block 外文字仍按普通消息发送；多个 block 按出现顺序处理。
 
 ## 5. 构建自定义 listener / orchestrator
 
-内置 orchestrator 不是必需的。需要自定义自动化时，直接连接：
+内置 orchestrator 不是必需的。需要自定义自动化时，直接连接（仅限本机程序，拒绝网页来源；命名账号的端口见其数据目录下的 `port` 文件）：
 
 ```text
-ws://localhost:9231
+ws://127.0.0.1:9231
 ```
 
 自定义 listener 可以：
@@ -336,7 +329,7 @@ ws://localhost:9231
 
 ```js
 const WebSocket = require('ws')
-const ws = new WebSocket('ws://localhost:9231')
+const ws = new WebSocket('ws://127.0.0.1:9231')
 
 ws.on('message', async (raw) => {
   const event = JSON.parse(raw.toString())
@@ -459,4 +452,4 @@ harness: codex exec resume {session-id} < {task-path}
 
 ## Persistent service bootstrap
 
-This Skill owns `wechat-bro/daemon`, `wechat-bro/orchestrator`. The `daemon-service-manage` Skill is required. Run `node skills/wechat-bro/bin/services.mjs setup` for idempotent registration through `serviceman`; run `status` to inspect or `doctor` to fail if a service is not online. Existing process configuration is preserved. Do not create unqualified legacy PM2 names.
+This Skill owns one service per account, `wechat-bro/<profile>` (`wechat-bro/default` normally). `daemon-service-manage` is required. From the installed Skill directory run `node bin/services.mjs setup [--profile NAME] [--harness NAME]`; it is idempotent. Add `--replace-legacy` only to migrate the older `wechat-bro/daemon` + `wechat-bro/orchestrator` pair. `status` lists every account; `doctor` fails if a service is not online.

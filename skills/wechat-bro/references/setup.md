@@ -14,10 +14,14 @@
 本 Skill 的 frontmatter 声明 `requires.skills: [daemon-service-manage]`。先按该 Skill 检查 PM2 和 `serviceman`，并确定机器、服务名和启动账户。确认用户此次确实授权**长期运行微信服务**后，在已安装的 wechat-bro Skill 目录执行：
 
 ```sh
-node bin/services.mjs setup
+node bin/services.mjs setup                      # 默认账号
+node bin/services.mjs setup --profile work       # 另一个微信账号
+node bin/services.mjs setup --replace-legacy     # 从旧的双服务迁移
 ```
 
-该命令注册 `wechat-bro/daemon` 和 `wechat-bro/orchestrator` 两个 PM2 服务，使用发布版 `npx -y wechat-bro@latest` 启动；默认 orchestrator harness 为 `codex`。若用户需要其他 harness，应在应用服务定义变更前确认，不要声称脚本会自动识别当前 harness。不得从 Git worktree、源码 `node src/cli.js` 或手工后台 `&` 启动生产服务。
+每个微信账号只注册**一个** PM2 服务 `wechat-bro/<profile>`，运行发布版 `npx -y wechat-bro@latest start`。未传 `--harness` 时按 codex、claude、copilot、pi 的顺序选用已安装的 CLI。新服务健康后才删除旧的 `daemon` / `orchestrator`；失败会恢复旧服务。迁移会让微信网页重新打开一次，先告知用户。不得从 Git worktree、源码 `node src/cli.js` 或手工后台 `&` 启动生产服务。
+
+额外账号需要用户先在 WebHelm Extension 的 Advance → Profiles 创建同名 Profile；代理不得代建。之后所有命令加 `--profile <name>`。
 
 首次启用开机持久化时，按照 `daemon-service-manage` 的指引检查 PM2 startup hook、保存 process list；`sudo` / 系统级启动授权须交给用户确认，不得自动执行。
 
@@ -30,10 +34,10 @@ npx --yes wechat-bro@latest status
 npm view wechat-bro version
 ```
 
-- 两个服务均为 `online` 且发布版 version / daemon.version / orchestrator.version 与 `npm view wechat-bro version` 一致时，才称服务 Ready；不同版本先诊断，**不得**直接重启正在服务的实例。
+- 该账号的服务为 `online` 且发布版 version / daemon.version / orchestrator.version 与 `npm view wechat-bro version` 一致时，才称服务 Ready；不同版本先诊断，**不得**直接重启正在服务的实例。
 - 未扫描微信登录码时 `login_required` 是需要账号主人扫码的明确状态，不是允许代理突破登录或自动发送消息的理由。只在用户明确要求展示二维码时执行 `npx --yes wechat-bro@latest barcode`。
 - 验收时不可向联系人发送测试消息、关注联系人、批量导出聊天或更改账号权限。检查只读状态、服务日志和版本号即可。
-- 汇报：目标机器、依赖健康、两个服务的实际运行状态、发布版版本、登录状态及仍需的**唯一下一步人工操作**；失败时给出具体阻断并保持现有运行服务。
+- 汇报：目标机器、依赖健康、各账号服务的实际运行状态、发布版版本、登录状态及仍需的**唯一下一步人工操作**；失败时给出具体阻断并保持现有运行服务。
 
 ## D. 恢复或升级
 

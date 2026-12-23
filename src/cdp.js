@@ -18,9 +18,9 @@
 const { EventEmitter } = require('events')
 const fs = require('fs')
 const net = require('net')
-const os = require('os')
 const path = require('path')
 const WebSocket = require('ws')
+const { webhelmSocket, currentProfile, ensureProfile, DEFAULT_PROFILE } = require('./account')
 
 const MIN_WEBHELM_VERSION = '1.0.1'
 const HEARTBEAT_MS = 45_000
@@ -30,12 +30,7 @@ const COOKIE_FIELDS = ['name', 'value', 'url', 'domain', 'path', 'secure', 'http
 
 // App-owned Workspaces are provisioned through WebHelm's daemon IPC.
 // Never attach a tab without a WebHelm Session lease.
-function runtimeSocket() {
-  return process.env.WEBHELM_SOCKET || path.join(
-    process.env.WEBHELM_RUNTIME_DIR || path.join(os.homedir(), '.config/webhelm/runtime'),
-    'session-node.sock'
-  )
-}
+function runtimeSocket() { return webhelmSocket() }
 
 function requestRuntime(payload, timeout = 30000) {
   return new Promise((resolve, reject) => {
@@ -103,6 +98,11 @@ async function resolveEndpoint({ request = requestRuntime, env = process.env } =
   if (!versionAtLeast(status.version)) {
     throw dependencyError('Runtime version ' + String(status.version || 'unknown') +
       ' is older than required ' + MIN_WEBHELM_VERSION)
+  }
+  // Two accounts must never share a Chrome: verify who actually answered.
+  const wanted = currentProfile(env)
+  if (wanted !== (status.profile || DEFAULT_PROFILE)) {
+    throw dependencyError('expected Profile ' + wanted + ' but Runtime reports ' + String(status.profile || DEFAULT_PROFILE))
   }
   const endpoint = status.managed_chrome && status.managed_chrome.endpoint
   if (typeof endpoint !== 'string' || !/^https?:\/\//.test(endpoint)) {
@@ -279,6 +279,7 @@ class CdpPage extends EventEmitter {
     this.closed = false
     this._url = 'about:blank'
     this._bindings = new Map()
+    this.delivered = new Map() // binding -> { epoch, ids } for resumable bridges
     this._mainFrame = { url: () => this._url }
     conn.on('event', (method, params) => this._onEvent(method, params))
     conn.on('close', () => {
@@ -349,7 +350,20 @@ class CdpPage extends EventEmitter {
     if (!fn) return
     let args
     try { args = JSON.parse(payload) } catch { return }
+    if (args && !Array.isArray(args)) { // resumable bridge envelope
+      if (!this._firstDelivery(name, args)) return
+      args = args.args
+    }
     Promise.resolve().then(() => fn(...args)).catch((e) => console.error('[cdp] bridge handler failed:', e && e.message))
+  }
+
+  _firstDelivery(name, { epoch, id }) {
+    let seen = this.delivered.get(name)
+    if (!seen || seen.epoch !== epoch) this.delivered.set(name, seen = { epoch, ids: new Set() })
+    if (seen.ids.has(id)) return false
+    seen.ids.add(id)
+    if (seen.ids.size > 1000) seen.ids.delete(seen.ids.values().next().value)
+    return true
   }
 
   /** puppeteer-compatible: fn(...args) or a string expression; awaits promises. */
@@ -433,14 +447,37 @@ class CdpPage extends EventEmitter {
     }
   }
 
-  /** puppeteer-compatible: window[name](...args) calls fn(...args) in Node. */
-  async exposeFunction(name, fn) {
+  /**
+   * puppeteer-compatible: window[name](...args) calls fn(...args) in Node.
+   * resumable: the page keeps a bounded log of recent calls, so a reconnected
+   * client can fetch the ones made while no client was attached.
+   */
+  async exposeFunction(name, fn, { resumable = false } = {}) {
     const binding = `__wb_${name}`
     this._bindings.set(binding, fn)
     await this.send('Runtime.addBinding', { name: binding })
-    const shim = `window.${name} = (...a) => { try { window.${binding}(JSON.stringify(a)) } catch (e) {} return Promise.resolve() }`
+    const plain = `window.${name} = (...a) => { try { window.${binding}(JSON.stringify(a)) } catch (e) {} return Promise.resolve() }`
+    const shim = !resumable ? plain : `(() => {
+      const log = window.${binding}_log || (window.${binding}_log = { epoch: Math.random().toString(36).slice(2), next: 1, rows: [], size: 0 })
+      window.${name} = (...a) => {
+        try {
+          const row = JSON.stringify({ epoch: log.epoch, id: log.next++, args: a })
+          log.rows.push(row); log.size += row.length
+          while (log.rows.length > 1 && (log.rows.length > 200 || log.size > 33554432)) log.size -= log.rows.shift().length
+          window.${binding}(row)
+        } catch (e) {}
+        return Promise.resolve()
+      }
+    })()`
     await this.send('Page.addScriptToEvaluateOnNewDocument', { source: shim })
     await this.evaluate(shim)
+  }
+
+  /** Deliver logged calls this client has not seen. Duplicates are dropped. */
+  async replayMissed(name) {
+    const binding = `__wb_${name}`
+    const rows = await this.evaluate(`(window.${binding}_log ? window.${binding}_log.rows.slice() : [])`)
+    for (const payload of rows || []) this._onBinding({ name: binding, payload })
   }
 
   /** Minimal ElementHandle: enough for <input type=file> uploads. */
@@ -528,6 +565,7 @@ class WebHelmBrowser extends EventEmitter {
 
   /** Open one tab through WebHelm. Never launches or kills Chrome. */
   static async open({ url = 'about:blank', headed = false, dataDir, viewport, allowOrphanRecovery = false } = {}) {
+    await ensureProfile()
     const { endpoint } = await resolveEndpoint()
     await reapStaleSession(dataDir)
     const started = await startWechatSession({ url, dataDir, allowOrphanRecovery })
@@ -548,6 +586,44 @@ class WebHelmBrowser extends EventEmitter {
       try { await destroyWechatWorkspace({ sessionId: started.session_id, dataDir }) }
       catch (cleanupError) { e.cleanupError = cleanupError }
       throw e
+    }
+  }
+
+  /**
+   * Reattach to the SAME tab after losing the CDP socket or a few heartbeats.
+   * Only valid while WebHelm still honours our Session (it hands Sessions over
+   * across its own upgrades) and the tab is still on `origin`. Returns null
+   * when the tab must be replaced; never navigates or releases anything.
+   */
+  async resume({ origin, request = requestRuntime, wait = ms => new Promise(r => setTimeout(r, ms)), attempts = 10 } = {}) {
+    if (this.closed) return null
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      if (attempt) await wait(2000)
+      try {
+        const receipt = await request({ op: 'heartbeat', session_id: this.sessionId }, 15000)
+        if (!receipt.alive || receipt.session_id !== this.sessionId) return null
+        break
+      } catch (error) {
+        if (/unknown session_id/i.test(String(error.message)) || attempt === attempts - 1) return null
+      }
+    }
+    let conn
+    try {
+      const { endpoint } = await resolveEndpoint({ request })
+      conn = await CdpConnection.connect(`${wsBase(endpoint)}/devtools/page/${this.targetId}`)
+      const page = new CdpPage(conn)
+      await page.init()
+      if (new URL(page.url()).origin !== origin) throw new Error('tab left ' + origin)
+      page.delivered = this.page.delivered
+      const next = new WebHelmBrowser({ sessionId: this.sessionId, targetId: this.targetId, page, dataDir: this.dataDir })
+      // Ownership moves to `next`: silence this object without releasing the tab.
+      this.closed = true
+      clearInterval(this._hb)
+      try { this.page.close() } catch {}
+      return next
+    } catch {
+      if (conn) conn.close()
+      return null
     }
   }
 

@@ -4,7 +4,7 @@
  * cli.js — WebSocket + stdin JSON-line interface for AI agents.
  *
  * Uses a long-lived WebHelm Chrome tab for wx.qq.com; never starts Chrome.
- * Supports multiple agents via WebSocket (ws://localhost:9231).
+ * Supports multiple agents via WebSocket (ws://127.0.0.1:9231, this machine only).
  * Also reads JSON commands from stdin for backward compatibility.
  *
  * Usage:
@@ -36,12 +36,21 @@
 
 'use strict'
 
+// Select the account before loading modules that read its data directory.
+const { selectAccount, clientPort, serverPort, savePort } = require('./account')
+let ACCOUNT
+try { ACCOUNT = selectAccount() } catch (error) {
+  process.stderr.write(`[cli] ${error.message}\n`)
+  process.exit(2)
+}
+
 const fs = require('fs')
 const path = require('path')
 const os = require('os')
 const { execSync } = require('child_process')
 const readline = require('readline')
 const { WebHelmBrowser, findSystemChrome, resolveEndpoint } = require('./cdp')
+const { ensureProfile } = require('./account')
 const qrcode = require('qrcode-terminal')
 // NOTE: WeChat login QR code is intentionally NOT drawn in the terminal.
 // The scan event emits {url} — open it in a browser window (headless mode)
@@ -289,7 +298,8 @@ function saveUserAvatar(data) {
 function write(obj) {
   // --quiet: events only. Without it, everything (events + responses) is written.
   if (QUIET && !(obj && obj.event)) return
-  process.stdout.write(JSON.stringify(obj) + '\n')
+  // `start` keeps chats out of the service manager's log (messages.jsonl has them).
+  if (!_embedded) process.stdout.write(JSON.stringify(obj) + '\n')
   // Broadcast events (not responses) to WebSocket clients
   if (_wsBroadcast && obj && obj.event) {
     _wsBroadcast(obj)
@@ -305,6 +315,8 @@ function log(...args) {
 
 // ── Graceful shutdown ─────────────────────────────────────────────────────
 let _wsServer = null  // set by main()
+let _embedded = false  // `start`: daemon + orchestrator in this process
+let _stopOrchestrator = null
 let _exitSave = null  // set by main(): flush cookies to disk before exit
 let _lifecycle = null  // daemon-owned auth/lifecycle state
 let _releaseBrowser = null
@@ -314,6 +326,7 @@ let _shutdownPromise = null
 function shutdown() {
   if (_shutdownPromise) return _shutdownPromise
   if (_markDaemonStopping) _markDaemonStopping()
+  if (_stopOrchestrator) { try { _stopOrchestrator() } catch {} }
   log('Shutting down...')
   if (_lifecycle) { try { _lifecycle.stop() } catch {} }
   if (_exitSave) { try { _exitSave() } catch {} }
@@ -456,7 +469,7 @@ async function sendCommandViaWs(ws, request) {
  */
 async function tryConnectAsClient(port, request) {
   return new Promise((resolve) => {
-    const ws = new WebSocket(`ws://localhost:${port}`)
+    const ws = new WebSocket(`ws://127.0.0.1:${port}`)
     const timeout = setTimeout(() => {
       ws.close()
       resolve(false)
@@ -545,7 +558,10 @@ function printHelp() {
   const help = `wechat-bro — AI agent interface for WeChat Web
 
 Usage:
-  wechat-bro                        Start daemon in foreground (WebSocket ws://localhost:9231)
+  wechat-bro start [--harness <name>] [--profile <name>]
+                                    Run everything for one WeChat account in one
+                                    process. Use this for normal operation.
+  wechat-bro                        Start only the daemon in foreground (ws://127.0.0.1:9231)
   wechat-bro --daemon               Start daemon explicitly (same as above)
   wechat-bro <command> [--flags]    Run one command via the running daemon
                                     (error if no daemon is running)
@@ -555,7 +571,9 @@ Usage:
 
 Flags:
   --headed          Show browser window (default: headless)
-  --port <port>     WebSocket port (default: 9231, env WS_PORT)
+  --profile <name>  WeChat account: uses the existing WebHelm Profile of that
+                    name, with its own login, data and port (default: default)
+  --port <port>     WebSocket port (default: 9231; other accounts get their own)
   --daemon          Run as daemon (serve WebSocket clients)
   --quiet           Events-only output on stdout (suppress other stdout noise)
   --pretty          Pretty-print command responses (JSON with 2-space indent)
@@ -631,23 +649,29 @@ async function main() {
   }
 
   if (argv[0] === 'doctor') {
+    await ensureProfile()
     const info = await resolveEndpoint()
     process.stdout.write(JSON.stringify({
       ok: true, dependency: 'webhelm', version: info.version,
-      endpoint: info.endpoint, profile: info.profile,
+      endpoint: info.endpoint, profile: info.profile, account: ACCOUNT.name,
     }) + '\n')
     return
   }
 
-  const WS_PORT = parseInt(process.env.WS_PORT || extractPort(argv) || '9231', 10)
   const cliRequest = parseCliCommand()
-  const forceDaemon = argv.includes('--daemon')
+  _embedded = !!cliRequest && cliRequest.cmd === 'start'
+  const isOrchestrator = !!cliRequest && cliRequest.cmd === 'orchestrator'
+  const forceDaemon = _embedded || (argv.includes('--daemon') && !isOrchestrator)
+  const serves = forceDaemon || isOrchestrator || (!cliRequest && process.stdin.isTTY)
+  const explicitPort = extractPort(argv) || process.env.WS_PORT
+  const WS_PORT = serves ? await serverPort(ACCOUNT, explicitPort) : clientPort(ACCOUNT, explicitPort)
+  if (_embedded) process.env.WECHAT_BRO_LOG = '1' // lifecycle diagnostics, no message text
+  if (serves) process.env.WS_PORT = String(WS_PORT) // AI workers reach this account
 
   // `orchestrator` is a LOCAL mode (its own long-lived process): connect to
   // the daemon as a WS client and dispatch watched-contact messages to
   // harness tasks configured via *.agent.md frontmatter.
-  const firstPosArg = argv.find(a => !a.startsWith('--'))
-  if (firstPosArg === 'orchestrator') {
+  if (isOrchestrator) {
     const { runOrchestrator } = require('./orchestrator')
     await runOrchestrator({ port: WS_PORT })
     return
@@ -707,7 +731,7 @@ async function main() {
   // instead of launching Chrome on top of a dead WebSocket server.
   try {
     await ws.ready
-    log(`WebSocket server: ws://localhost:${WS_PORT}`)
+    log(`WebSocket server: ws://127.0.0.1:${WS_PORT}`)
   } catch (e) {
     const msg = (e && (e.message || String(e))) || ''
     if ((e && e.code === 'EADDRINUSE') || /EADDRINUSE/.test(msg)) {
@@ -718,9 +742,20 @@ async function main() {
     process.exit(1)
   }
 
+  if (_embedded) {
+    // Same WebSocket protocol as a separate orchestrator, minus the second
+    // process. Waits for the page through the normal pageReady gate.
+    const { runOrchestrator } = require('./orchestrator')
+    runOrchestrator({ port: WS_PORT, embedded: true })
+      .then(handle => { _stopOrchestrator = handle.stop })
+      .catch(error => { console.error('[cli] Fatal: orchestrator:', error.message); onShutdownSignal() })
+  }
+
   let browser = await WebHelmBrowser.open({ url: 'about:blank', headed: HEADED, dataDir: DATA_DIR, allowOrphanRecovery: true })
+  // Only the process that owns the account's tab may publish its port.
+  savePort(ACCOUNT, WS_PORT)
   let page = (await browser.pages())[0]
-  _releaseBrowser = () => browser.close()
+  _releaseBrowser = () => browser && browser.close()
   let bootstrapping = true
   let daemonStopping = false
   _markDaemonStopping = () => { daemonStopping = true }
@@ -735,7 +770,8 @@ async function main() {
     log,
     emit: write,
     flush: () => saveCookies(page),
-    recoverPage: (reason) => reconnectBrowser(reason),
+    // A crashed renderer cannot be reattached; everything else gets one try.
+    recoverPage: async (reason, attempt) => (!attempt && reason !== 'page error' && await resumeBrowser(reason)) || reconnectBrowser(reason),
   })
   _lifecycle = lifecycle
   lifecycle.setPage(page).start()
@@ -804,16 +840,45 @@ async function main() {
     nextPage.on('close', () => {
       if (!daemonStopping && nextPage === page) lifecycle.pageLost('page closed')
     })
-    await nextPage.exposeFunction('sendToWebHelm', handleBrowserEvent)
+    await nextPage.exposeFunction('sendToWebHelm', handleBrowserEvent, { resumable: true })
+  }
+
+  /** Reattach to the owner's existing tab: no reload, so a half-typed or
+   *  in-flight message survives. Null means the tab really has to be replaced. */
+  async function resumeBrowser(reason) {
+    if (!browser || daemonStopping) return null
+    const next = await browser.resume({ origin: new URL(WX_URL).origin })
+    if (!next) return null
+    const nextPage = (await next.pages())[0]
+    browser = next
+    page = nextPage
+    _releaseBrowser = () => browser.close()
+    try {
+      const ready = await nextPage.evaluate(() => !!(window.WechatyBro && window.WechatyBro.vars.initState))
+      if (!ready) return null
+      wireBrowser(next)
+      await wirePage(nextPage)
+      await nextPage.replayMissed('sendToWebHelm')
+      // The mounted panel holds the previous connection's private nonce.
+      await nextPage.evaluate(() => { const el = document.getElementById('wechat-bro-management'); if (el) el.remove() })
+      await mountManagementUi(nextPage)
+      if (nextPage.closed) return null
+    } catch (error) {
+      log('Tab reattach failed:', error.message)
+      return null
+    }
+    bootstrapping = false
+    log('Reattached to the existing WeChat tab after', reason)
+    return nextPage
   }
 
   async function reconnectBrowser(reason) {
     const oldBrowser = browser
-    const oldPage = page
     bootstrapping = true
     page = null
     browser = null
-    try { await oldBrowser.close() } catch {}
+    // A previous attempt may have failed before opening a replacement.
+    if (oldBrowser) { try { await oldBrowser.close() } catch {} }
     browser = await WebHelmBrowser.open({ url: 'about:blank', headed: HEADED, dataDir: DATA_DIR, allowOrphanRecovery: true })
     _releaseBrowser = () => browser.close()
     page = (await browser.pages())[0]
@@ -867,6 +932,7 @@ async function main() {
       // (cookie flush + browser.close() give the socket time to flush the reply).
       daemonStopping = true
       lifecycle.stop()
+      if (_stopOrchestrator) _stopOrchestrator()
       setImmediate(async () => {
         try { await browser.close(); process.exit(0) }
         catch (error) { log('WeChat Group deletion failed:', error.message); process.exit(1) }
@@ -880,7 +946,7 @@ async function main() {
   // Page is injected + logged in (or login timed out) — flush queued commands.
   _markPageReady()
 
-  log('Daemon ready — serving WebSocket clients on ws://localhost:' + WS_PORT)
+  log('Daemon ready — serving WebSocket clients on ws://127.0.0.1:' + WS_PORT)
   
   // Daemon stays alive until `exit` command, SIGINT or SIGTERM.
   // (No stdin reader: background-spawned daemons have no stdin.)

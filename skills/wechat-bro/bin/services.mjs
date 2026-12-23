@@ -1,27 +1,116 @@
 #!/usr/bin/env node
-import {spawnSync} from 'node:child_process';
-const skill="wechat-bro";
-const definitions=[["daemon", "npx", ["-y", "wechat-bro@latest", "--daemon", "--port", "9231", "--quiet"]], ["orchestrator", "npx", ["-y", "wechat-bro@latest", "orchestrator", "--harness", "codex", "--port", "9231"]]];
-const home=process.env.HOME||'';
-const expand=s=>s.replaceAll('__HOME__',home);
-const action=process.argv[2]||'status';
-if(!['setup','status','doctor'].includes(action)){console.error('usage: node skills/'+skill+'/bin/services.mjs setup|status|doctor');process.exit(2)}
-const run=(cmd,args)=>{const p=spawnSync(cmd,args,{encoding:'utf8'});if(p.error)throw p.error;if(p.status!==0)throw new Error(cmd+' failed: '+String(p.stderr||p.stdout).slice(0,300));return p.stdout};
-try {
- const pm2=JSON.parse(run('npx',['--yes','pm2','jlist']));
- const report=[];
- for(const [service,binary,args] of definitions){
-   const id=skill+'/'+service;
-   const current=pm2.find(x=>x.name===id);
-   if(action==='setup'&&!current){
-      if(skill==='family-tutor')throw new Error('family-tutor/orchestrator missing: provision product runtime before setup; serviceman must not infer its working directory');
-      const result=spawnSync('serviceman',['define','--skill',skill,'--service',service,'--apply','--',binary,...args.map(expand)],{stdio:'inherit'});
-      if(result.error)throw result.error;
-      if(result.status!==0)throw new Error('failed to define '+id);
-   }
-   const live=action==='setup'?JSON.parse(run('npx',['--yes','pm2','jlist'])).find(x=>x.name===id):current;
-   report.push({service:id,state:live?.pm2_env?.status||'missing',registered:Boolean(live)});
- }
- console.log(JSON.stringify({skill,services:report},null,2));
- if(report.some(x=>x.state!=='online'))process.exitCode=2;
-} catch(e){console.error(e.message);process.exitCode=2}
+/**
+ * One PM2 service per WeChat account: wechat-bro/<profile>.
+ *
+ *   services.mjs setup  [--profile NAME] [--harness NAME] [--replace-legacy]
+ *   services.mjs status [--profile NAME]      (all accounts when omitted)
+ *   services.mjs doctor [--profile NAME]
+ */
+import { spawnSync } from 'node:child_process'
+import { realpathSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+
+const SKILL = 'wechat-bro'
+export const LEGACY = ['wechat-bro/daemon', 'wechat-bro/orchestrator']
+const HARNESSES = ['codex', 'claude', 'copilot', 'pi']
+const usage = 'usage: services.mjs setup|status|doctor [--profile NAME] [--harness NAME] [--replace-legacy]'
+
+export function parse(argv) {
+  const [action = 'status', ...rest] = argv
+  if (!['setup', 'status', 'doctor'].includes(action)) throw new Error(usage)
+  const options = { action }
+  for (let i = 0; i < rest.length; i++) {
+    if (rest[i] === '--replace-legacy') options.replaceLegacy = true
+    else if (['--profile', '--harness'].includes(rest[i]) && rest[i + 1] && !rest[i + 1].startsWith('--')) options[rest[i].slice(2)] = rest[++i]
+    else throw new Error(usage)
+  }
+  if (options.profile !== undefined && (!/^[a-z][a-z0-9]*(-[a-z0-9]+)*$/.test(options.profile) || options.profile.length > 20)) {
+    throw new Error('Profile must be 1-20 lowercase letters, digits or single hyphens, starting with a letter')
+  }
+  if (LEGACY.includes(`${SKILL}/${options.profile}`)) throw new Error('Profile name is reserved by an older service: ' + options.profile)
+  if (options.harness && !HARNESSES.includes(options.harness)) throw new Error('--harness must be one of: ' + HARNESSES.join(', '))
+  return options
+}
+
+export function serviceCommand(profile, harness) {
+  return ['npx', '-y', 'wechat-bro@latest', 'start', '--harness', harness, '--profile', profile]
+}
+
+const defaultRun = (cmd, args) => {
+  const p = spawnSync(cmd, args, { encoding: 'utf8', timeout: 120000 })
+  if (p.error) throw p.error
+  if (p.status !== 0) throw new Error(cmd + ' failed: ' + String(p.stderr || p.stdout).trim().slice(0, 300))
+  return p.stdout
+}
+const defaultSleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+export async function main(argv, { run = defaultRun, sleep = defaultSleep, write = console.log } = {}) {
+  const options = parse(argv)
+  const pm2 = (...args) => run('npx', ['--yes', 'pm2', ...args])
+  const list = () => {
+    const out = pm2('jlist')
+    return JSON.parse(out.slice(out.indexOf('[')))
+  }
+  const has = command => { try { run('/bin/sh', ['-c', 'command -v ' + command]); return true } catch { return false } }
+  const profile = options.profile || 'default'
+  const id = `${SKILL}/${profile}`
+  const state = p => p?.pm2_env?.status || 'missing'
+
+  if (options.action === 'setup') {
+    const processes = list()
+    const legacy = profile === 'default' ? processes.filter(p => LEGACY.includes(p.name)) : []
+    if (!processes.some(p => p.name === id)) {
+      if (legacy.length && !options.replaceLegacy) {
+        throw new Error('the older two-service setup is installed (' + legacy.map(p => p.name).join(', ') +
+          '). Re-run with --replace-legacy to replace it; WeChat Web reopens once')
+      }
+      const harness = options.harness || HARNESSES.find(has)
+      if (!harness) throw new Error('no supported AI CLI found; install one of: ' + HARNESSES.join(', '))
+      // Checks WebHelm and that the named Profile exists, before touching services.
+      run('npx', ['-y', 'wechat-bro@latest', 'doctor', '--profile', profile])
+
+      const running = legacy.filter(p => state(p) === 'online').map(p => p.name)
+      try {
+        // Orchestrator first, so it does not react to the daemon going away.
+        for (const name of [...running].reverse()) pm2('stop', name)
+        run('serviceman', ['define', '--skill', SKILL, '--service', profile, '--apply', '--', ...serviceCommand(profile, harness)])
+        await waitReady()
+      } catch (error) {
+        try { if (list().some(p => p.name === id)) pm2('delete', id) } catch {}
+        for (const name of running) { try { pm2('start', name) } catch {} }
+        throw new Error(error.message + (running.length ? ' (older services were started again)' : ''))
+      }
+      for (const p of legacy) pm2('delete', p.name)
+      pm2('save')
+    }
+  }
+
+  async function waitReady() {
+    let last = 'no answer'
+    for (let i = 0; i < 60; i++) {
+      await sleep(2000)
+      if (state(list().find(p => p.name === id)) === 'errored') throw new Error(id + ' failed to start; see: serviceman logs --skill wechat-bro --service ' + profile)
+      try {
+        const reply = JSON.parse(run('npx', ['-y', 'wechat-bro@latest', 'status', '--profile', profile]))
+        if (reply.ok && reply.data?.daemon?.healthy && reply.data?.orchestrator?.healthy) return
+        last = reply.error || 'unhealthy'
+      } catch (error) { last = error.message }
+    }
+    throw new Error(id + ' did not become ready: ' + last)
+  }
+
+  const now = list()
+  const names = options.profile || options.action === 'setup' ? [id]
+    : now.map(p => p.name).filter(name => name.startsWith(SKILL + '/'))
+  const report = (names.length ? names : [id]).map(name => {
+    const live = now.find(p => p.name === name)
+    return { service: name, state: state(live), registered: !!live, ...(LEGACY.includes(name) ? { legacy: true } : {}) }
+  })
+  write(JSON.stringify({ skill: SKILL, services: report }, null, 2))
+  return report.some(x => x.state !== 'online') ? 2 : 0
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(process.argv[1])) {
+  main(process.argv.slice(2)).then(code => { process.exitCode = code })
+    .catch(error => { console.error(error.message); process.exitCode = 2 })
+}
