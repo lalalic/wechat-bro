@@ -127,6 +127,17 @@ async function resolveEndpoint({ request = requestRuntime, env = process.env } =
   return { endpoint, version: status.version, profile: status.managed_chrome.profile_dir }
 }
 
+/** Whether Chrome still has this tab. Any doubt counts as "yes". */
+async function chromeHasTarget(targetId, request = requestRuntime) {
+  try {
+    const { endpoint } = await resolveEndpoint({ request })
+    const response = await fetch(endpoint.replace(/\/+$/, '') + '/json/list', { signal: AbortSignal.timeout(5000) })
+    if (!response.ok) return true
+    const targets = await response.json()
+    return !Array.isArray(targets) || targets.some(t => t.id === targetId)
+  } catch { return true }
+}
+
 /**
  * A daemon exclusively owns the named WeChat workspace. Never touch another
  * group's leases. Deletion closes the WeChat tabs directly, avoiding the
@@ -136,13 +147,13 @@ async function resolveEndpoint({ request = requestRuntime, env = process.env } =
  * Session records after their CDP targets disappear. This works with existing
  * WebHelm Runtime versions, without modifying or restarting the daemon.
  */
-async function destroyWechatWorkspace({ sessionId = null, dataDir = null } = {}) {
-  const state = await requestRuntime({ op: 'list' })
+async function destroyWechatWorkspace({ sessionId = null, dataDir = null, request = requestRuntime, targetExists = chromeHasTarget } = {}) {
+  const state = await request({ op: 'list' })
   const owned = (state.sessions || []).filter(s => s.workspace === WECHAT_WORKSPACE)
   if (owned.some(s => !sessionId || s.session_id !== sessionId)) {
     throw new Error('WeChat workspace contains a Session owned by a different daemon')
   }
-  const result = await requestRuntime({
+  const result = await request({
     op: 'workspace-delete', name: WECHAT_WORKSPACE, force: true,
   }, 45000)
   if (!result.deleted) throw new Error('WebHelm did not confirm WeChat Group deletion')
@@ -154,22 +165,25 @@ async function destroyWechatWorkspace({ sessionId = null, dataDir = null } = {})
   for (const session of owned) {
     let current = null
     for (let attempt = 0; attempt < 60; attempt++) {
-      const listing = await requestRuntime({ op: 'list' })
+      const listing = await request({ op: 'list' })
       current = (listing.sessions || []).find(s => s.session_id === session.session_id)
       if (!current || !current.target_id) break
+      // A Chrome restart gives tabs new ids, so WebHelm never sees the old
+      // one close and keeps it on the Session record. Ask Chrome itself.
+      if (!await targetExists(current.target_id, request)) { current = { ...current, target_id: null }; break }
       await new Promise(resolve => setTimeout(resolve, 100))
     }
     if (current && current.target_id) {
       throw new Error('WeChat Group was deleted but Chrome target did not close; Session not safe to recycle')
     }
     if (current) {
-      try { await requestRuntime({ op: 'stop', session_id: session.session_id }, 20000) }
+      try { await request({ op: 'stop', session_id: session.session_id }, 20000) }
       catch (error) {
         if (!/unknown session_id/i.test(String(error.message))) throw error
       }
     }
   }
-  const after = await requestRuntime({ op: 'list' })
+  const after = await request({ op: 'list' })
   if ((after.sessions || []).some(s => s.workspace === WECHAT_WORKSPACE)) {
     throw new Error('WebHelm deleted WeChat Group but failed to revoke its Session leases')
   }
@@ -654,4 +668,4 @@ function findSystemChrome() {
   return candidates.find((p) => fs.existsSync(p)) || null
 }
 
-module.exports = { WebHelmBrowser, CdpPage, CdpConnection, findSystemChrome, serializeArgs, requestRuntime, startWechatSession, destroyWechatWorkspace, resolveEndpoint, versionAtLeast, MIN_WEBHELM_VERSION, wsBase }
+module.exports = { WebHelmBrowser, CdpPage, CdpConnection, findSystemChrome, serializeArgs, requestRuntime, startWechatSession, destroyWechatWorkspace, chromeHasTarget, resolveEndpoint, versionAtLeast, MIN_WEBHELM_VERSION, wsBase }
