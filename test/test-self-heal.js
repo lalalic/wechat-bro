@@ -64,6 +64,10 @@ async function run() {
   assert.deepEqual(orphan.cleaned, [{ dataDir: '/tmp/wechat-test' }])
   assert.match(orphan.messages[0], /removed orphaned/)
 
+  const prefixed = harness({ firstError: 'Error: ' + EXHAUSTED })
+  assert.deepEqual(await prefixed.start(), healthy, 'WebHelm 3.x prefixes the message with Error:')
+  assert.equal(prefixed.cleaned.length, 1)
+
   const active = harness({ sessions: [{ workspace: 'WeChat', session_id: 'live' }] })
   await assert.rejects(active.start(), new RegExp(EXHAUSTED))
   assert.equal(active.cleaned.length, 0, 'must not destroy an active WeChat Session')

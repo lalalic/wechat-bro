@@ -525,7 +525,7 @@ async function startWechatSession({ url, dataDir, allowOrphanRecovery = false, r
   try {
     return await start()
   } catch (error) {
-    if (!allowOrphanRecovery || !/^Workspace WeChat pool is exhausted at size 1$/.test(String(error.message))) throw error
+    if (!allowOrphanRecovery || !/^(?:Error: )?Workspace WeChat pool is exhausted at size 1$/.test(String(error.message))) throw error
     const capacity = await request({ op: 'capacity', workspace: WECHAT_WORKSPACE })
     const active = await request({ op: 'list' })
     if (capacity.poolSize !== 1 || capacity.idle !== 0 || capacity.leased !== 1 ||
