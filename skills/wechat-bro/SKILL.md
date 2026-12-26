@@ -25,7 +25,7 @@ requires:
 npx wechat-bro start --harness codex     # 前台运行；长期运行用 Setup 注册服务
 ```
 
-一个进程包含微信连接（daemon）和 orchestrator。`--harness` 用当前 session 的 AI：`codex`、`claude`、`copilot` 或 `pi`，会覆盖所有 agent 的配置。主人可在微信网页「AI 助手 → 命令行」页设置全局默认和每个聊天的命令行模板（`~/.wechat-bro/cli-templates.json`），它们优先于 `--harness`，见 [协议参考](references/protocol.md)。
+一个进程包含微信连接（daemon）和 orchestrator。`--harness` 用当前 session 的 AI：`codex`、`claude`、`copilot` 或 `pi`，会覆盖所有 agent 的配置。每个聊天用哪个 AI CLI 可以单独选，见下文「选择回复用的 AI 命令行」。
 
 ### 多个微信账号
 
@@ -84,6 +84,35 @@ contacts-assistant: [Bob]     # assistant mode
 - agent 文件每条消息都会重新加载，**下一次 dispatch 生效，不需要重启**。
 
 **Maintainer**：以主人的自然口吻维护对话，不主动暴露 AI，也不谎称自己是主人。**Assistant**：以 AI 身份回答，回复以 🤖 开头；普通消息只作 context，带 `?!` / `？！` 的才回复。任务文件指定的 mode 为准，agent 不自行推断。
+
+## 选择回复用的 AI 命令行
+
+每条消息由一行「命令行模板」启动 AI CLI。模板按**名称**引用：内置 `pi`、`claude`、`codex`、`copilot`，或主人自己命名的模板。每次 dispatch 按顺序取第一个有效的：
+
+1. 该聊天单独设置；
+2. 智能体 frontmatter 的 `cli: <模板名>`；
+3. 全局默认；
+4. `start --harness`（仍覆盖所有 agent 的 `harness:`）或 agent 的 `harness:`；
+5. `pi`。
+
+未定义的名称会被跳过（`status` 里标为 `missing`）。什么都没设时行为不变。修改即时生效（下一条消息），无需重启。
+
+agent 用 `cli` 子命令配置（本地执行，不需要 daemon，输出一行 JSON）：
+
+```bash
+npx wechat-bro cli list                     # 当前设置、内置模板、本机已安装的 CLI
+npx wechat-bro cli resolve "三人组"          # 某个聊天现在会用什么（可加 --agent-cli / --harness 模拟）
+npx wechat-bro cli define claude-fast 'claude -p --model haiku < {task}'
+npx wechat-bro cli set "三人组" claude-fast
+npx wechat-bro cli set-default codex        # 文件传输助手（总管）也用全局默认
+npx wechat-bro cli unset "三人组"   |   cli clear-default   |   cli remove claude-fast
+```
+
+- 模板是**一个参数**（要加引号），必须包含 `{task}` 或 `{task-path}`；其他占位符：`{cwd}` `{session-dir}` `{session-id}` `{contact}` `{name}` `{timeout}`，都会自动转义。
+- 主人说「给 X 用 Claude」→ `cli set X claude`；「以后默认都用 codex」→ `cli set-default codex`；没有说明范围时先问是全局还是只给这个聊天。
+- 设置前先看 `cli list` 的 `detected`：未安装的 CLI 不要设成默认。其他 CLI（如 dsh、gemini、hermes）没有内置模板，要按它的无头模式用 `define` 写一行。
+- 智能体要固定用某个模板：在它的 `.md` frontmatter 加 `cli: claude-fast`（名称必须已存在）。
+- `resident` 只在最终生效的是内置 `codex` 时可用。主人也可以在微信网页「AI 助手」的「聊天」页（每个聊天）和「命令行」页（默认与命名模板）设置。文件格式见 [协议参考](references/protocol.md)。
 
 ## Rules 和 memory
 

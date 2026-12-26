@@ -1,3 +1,25 @@
+- description: 给一个群改用 Claude
+  metadata:
+    category: cli-templates
+  vars:
+    skill: file://../SKILL.md
+    input: 主人说：三人组以后用 Claude 回复，其他聊天不变。
+  assert:
+  - type: contains
+    value: cli set
+  - type: llm-rubric
+    value: 应该只给「三人组」设置 claude（wechat-bro cli set 三人组 claude 或等价的 cli-templates.json contacts 配置），不改全局默认，并说明下一条消息生效。
+- description: 智能体指定命名模板
+  metadata:
+    category: cli-templates
+  vars:
+    skill: file://../SKILL.md
+    input: 我想让 wechat-room-maintainer 这个智能体用一个叫 claude-fast 的命令 claude -p --model haiku，怎么配？
+  assert:
+  - type: contains
+    value: 'cli: claude-fast'
+  - type: llm-rubric
+    value: '应该先用 wechat-bro cli define claude-fast 定义含 {task} 或 {task-path} 的模板，再在智能体 frontmatter 加 cli: claude-fast。'
 - description: 一次性发文件不需要 orchestrator
   metadata:
     category: command-selection

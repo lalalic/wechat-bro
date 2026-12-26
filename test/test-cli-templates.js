@@ -93,7 +93,74 @@ const { createUiController } = require('../src/ui-control')
     assert.equal(fs.readFileSync(marker, 'utf8'), 'Alice', 'per-chat template runs with {contact} filled in')
     fs.rmSync(work, { recursive: true, force: true })
 
-    console.log('CLI templates: resolution order, validation, revisions, detection, UI actions, dispatch PASS')
+    // Named templates: agent `cli:` beats the default; undefined names are skipped.
+    t.saveTemplate(tmp, { scope: 'template', name: 'claude-fast', template: 'claude -p --model haiku < {task}' })
+    t.saveTemplate(tmp, { scope: 'default', template: 'codex' })
+    r = t.resolveTemplate({ dataDir: tmp, contact: 'Bob', agentHarness: 'codex', agentCli: 'claude-fast' })
+    assert.equal(r.source, 'agent-cli'); assert.equal(r.named, 'claude-fast'); assert.equal(t.displayName(r), 'claude-fast')
+    r = t.resolveTemplate({ dataDir: tmp, contact: 'Bob', agentHarness: 'pi', agentCli: 'nope' })
+    assert.equal(r.source, 'default'); assert.deepEqual(r.missing, ['nope'], 'undefined agent cli is skipped, not run')
+    t.saveTemplate(tmp, { scope: 'contact', context: 'Bob', template: 'claude-fast' })
+    assert.equal(t.resolveTemplate({ dataDir: tmp, contact: 'Bob', agentCli: 'codex' }).source, 'contact')
+    assert.throws(() => t.saveTemplate(tmp, { scope: 'template', name: 'claude-fast', template: null }), /正在被使用/)
+    assert.throws(() => t.saveTemplate(tmp, { scope: 'template', name: 'codex', template: 'x {task}' }), /内置/)
+    assert.throws(() => t.saveTemplate(tmp, { scope: 'template', name: 'bad name', template: 'x {task}' }), /名称/)
+    assert.throws(() => t.saveTemplate(tmp, { scope: 'contact', context: 'Bob', template: 'nosuch' }), /没有名为/)
+    // Hand-edited file pointing at a missing name never runs it as a command.
+    fs.writeFileSync(path.join(tmp, t.FILE_NAME), JSON.stringify({ contacts: { Bob: 'rm-rf' } }))
+    r = t.resolveTemplate({ dataDir: tmp, contact: 'Bob', agentHarness: 'codex' })
+    assert.equal(r.builtin, 'codex'); assert.deepEqual(r.missing, ['rm-rf'])
+    fs.rmSync(path.join(tmp, t.FILE_NAME))
+
+    // `wechat-bro cli` command.
+    const { runCliCommand } = require('../src/cli-command')
+    const cli = argv => runCliCommand(argv, { dataDir: tmp, envPath: '' })
+    cli(['define', 'fast', 'claude', '-p', '<', '{task}'])
+    cli(['set', '三人组', 'fast'])
+    cli(['set-default', 'codex'])
+    let out = cli(['resolve', '三人组'])
+    assert.equal(out.name, 'fast'); assert.equal(out.template, 'claude -p < {task}')
+    assert.equal(cli(['resolve', 'Other']).name, 'codex')
+    assert.throws(() => cli(['set', 'filehelper', 'claude']), /global default/)
+    assert.throws(() => cli(['remove', 'fast']), /正在被使用/)
+    cli(['unset', '三人组']); cli(['clear-default']); cli(['remove', 'fast'])
+    out = cli(['list'])
+    assert.deepEqual(out.templates, {}); assert.equal(out.default, null); assert.ok(out.builtins.codex)
+    assert.throws(() => cli(['bogus']), /unknown cli subcommand/)
+
+    // UI catalog: unloaded chats from the log and agents, current default.
+    fs.writeFileSync(path.join(tmp, 'messages.jsonl'), [
+      { event: 'message:text', data: { from: '三人组', to: 'me', MMIsChatRoom: true, Content: 'hi' } },
+      { event: 'message:text', data: { from: 'me', to: 'Alice', Content: 'x' } },
+      { event: 'message:text', data: { from: 'me', to: 'filehelper', Content: 'x' } },
+    ].map(e => JSON.stringify(e)).join('\n') + '\n')
+    const ui2 = createUiController({
+      dataDir: tmp, detect: () => [],
+      send: async c => c.cmd === 'status'
+        ? { orchestrator: { contexts: [{ context: 'Bob', state: 'watching', watching: true, agent: 'a', cli: { name: 'codex', source: 'agent' } }],
+            cli: { default: { name: 'codex', source: 'agent' }, startHarness: 'codex' } }, daemon: {} }
+        : c.cmd === 'contacts' ? ['Alice', 'filehelper'] : [],
+      agents: () => [{ path: '/x', data: { name: 'a', type: 'room', contacts: ['All Saints'], cli: 'fast' } }],
+    })
+    const cat = await ui2.handle({ action: 'catalog' })
+    assert.deepEqual(cat.unloaded.map(u => u.name).sort(), ['All Saints', 'Bob', '三人组'].sort())
+    assert.equal(cat.unloaded.find(u => u.name === '三人组').isRoom, true)
+    assert.deepEqual(cat.cliDefault, { name: 'codex', source: 'agent', startHarness: 'codex' })
+    assert.equal(cat.agents[0].cli, 'fast')
+    // Agent editor may set `cli:` to a defined name only.
+    const agentFile = path.join(tmp, 'agents', 'wechat-x.agent.md')
+    fs.mkdirSync(path.dirname(agentFile), { recursive: true })
+    fs.writeFileSync(agentFile, '---\nname: wechat-x\ntype: contact\n---\nbody')
+    const { loadAgentFile } = require('../src/orchestrator')
+    const ui3 = createUiController({ dataDir: tmp, send: async () => ({}), agents: () => [loadAgentFile(agentFile)], detect: () => [] })
+    let doc = await ui3.handle({ action: 'agent-read', name: 'wechat-x' })
+    await assert.rejects(ui3.handle({ action: 'agent-save', name: 'wechat-x', revision: doc.revision,
+      content: '---\nname: wechat-x\ntype: contact\ncli: nosuch\n---\nbody' }), /cli/)
+    await ui3.handle({ action: 'agent-save', name: 'wechat-x', revision: doc.revision,
+      content: '---\nname: wechat-x\ntype: contact\ncli: claude\n---\nbody' })
+    assert.match(fs.readFileSync(agentFile, 'utf8'), /cli: claude/)
+
+    console.log('CLI templates: resolution order, named templates, validation, revisions, detection, cli command, UI actions, dispatch PASS')
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }

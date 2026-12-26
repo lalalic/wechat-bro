@@ -34,6 +34,7 @@
 
     'textarea{height:210px;resize:vertical;font:12px ui-monospace,monospace;white-space:pre}',
     'textarea.cli{height:96px;white-space:pre-wrap;word-break:break-all}',
+    '.note.current{font-size:12px;color:#087f5b;background:#e3f2eb;padding:7px 9px;border-radius:6px;margin-top:0}',
     '.note code{font:11px ui-monospace,monospace;background:#f1f3f2;padding:0 3px;border-radius:3px}',
     '.actions{display:flex;gap:7px;flex-wrap:wrap;margin-top:10px}',
     '.actions button{padding:8px 10px;border-radius:6px;border:1px solid #ddd;background:#f6f6f6;cursor:pointer}',
@@ -54,9 +55,12 @@
     '<label>模式</label><select id="mode">',
     '<option value="maintainer">自动维护</option>',
     '<option value="assistant">助手 · 明确呼叫才回复</option></select>',
+    '<label>命令行</label><select id="route-cli"></select>',
+    '<div id="route-cli-note" class="note"></div>',
     '<div class="actions"><button id="watch" class="primary">关注 / 更新</button>',
     '<button id="unwatch">取消关注</button><button id="pause">暂停</button><button id="resume">恢复</button></div>',
-    '<p class="note">关注配置长期有效；暂停仅持续到本次服务重启。文件传输助手由总管固定管理。回复用哪个命令行，请在「命令行」页设置。</p>',
+    '<p class="note">关注配置长期有效；暂停仅持续到本次服务重启。文件传输助手由总管固定管理。点「关注 / 更新」会同时保存命令行选择；全局默认和自定义模板在「命令行」页设置。</p>',
+    '<p id="unloaded-note" class="note" hidden></p>',
     '</section>',
     '<section data-pane="agents" hidden><label>智能体</label><select id="agent"></select>',
     '<div id="agent-source" class="note"></div>',
@@ -64,10 +68,13 @@
     '<div class="actions"><button id="agent-load">读取</button>',
     '<button id="agent-save" class="primary">保存智能体</button></div>',
     '<p class="note">可编辑说明和提示词；路由请在「聊天」页调整，命令行请在「命令行」页设置，其他配置保持不变。</p></section>',
-    '<section data-pane="cli" hidden><label>范围</label>',
-    '<select id="cli-scope"><option value="default">全局默认</option><option value="contact">当前选中的联系人 / 群</option></select>',
+    '<section data-pane="cli" hidden><div id="cli-current" class="note current"></div><label>范围</label>',
+    '<select id="cli-scope"><option value="default">全局默认</option><option value="contact">当前选中的联系人 / 群</option>',
+    '<option value="template">命名模板（供智能体和聊天引用）</option></select>',
     '<div id="cli-target" class="note"></div>',
-    '<label>命令行</label><select id="cli-preset"></select>',
+    '<div id="cli-name-box" hidden><label>模板名称</label><select id="cli-name"></select>',
+    '<input id="cli-name-input" maxlength="40" placeholder="新模板名称，例如 claude-fast（字母、数字、_ . -）"></div>',
+    '<label id="cli-preset-label">命令行</label><select id="cli-preset"></select>',
     '<label>命令模板</label>',
     '<textarea id="cli-text" class="cli" spellcheck="false" aria-label="命令模板"></textarea>',
     '<div id="cli-effective" class="note"></div>',
@@ -91,7 +98,9 @@
   let seq = 0, catalog = null, agentRev = null, docRev = null, cliState = null
   const STATE_ZH = { watching: '关注中', paused: '已暂停', resident: '常驻', unwatched: '未关注' }
   const TYPE_ZH = { contact: '单聊', room: '群聊', orchestrator: '总管' }
-  const SOURCE_ZH = { contact: '该聊天单独设置', default: '全局默认', agent: '服务启动参数或智能体配置', builtin: '内置默认' }
+  const SOURCE_ZH = { contact: '该聊天单独设置', 'agent-cli': '智能体指定', default: '全局默认', agent: '服务启动参数或智能体配置', builtin: '内置默认' }
+  const INLINE = '__inline'
+  const NEW_TEMPLATE = '__new'
   const CUSTOM = '__custom'
   // Replace native macOS select popups: they do not reliably respect the
   // Shadow DOM's font size/viewport and can render huge and misplaced.
@@ -190,7 +199,7 @@
     activate(Math.max(0, activeOption))
   }
 
-  for (const id of ['contacts', 'route', 'mode', 'agent', 'cli-scope', 'cli-preset', 'scope', 'kind']) {
+  for (const id of ['contacts', 'route', 'mode', 'route-cli', 'agent', 'cli-scope', 'cli-name', 'cli-preset', 'scope', 'kind']) {
     const native = el(id)
     native.dataset.wbNative = 'true'
     const trigger = document.createElement('button')
@@ -287,16 +296,25 @@
     } catch(error) { alert(error.message,true) }
   }
   async function refresh() {
-    catalog = await request('catalog')
+    const [nextCatalog, nextCli] = await Promise.all([request('catalog'), request('cli-read')])
+    catalog = nextCatalog
+    cliState = nextCli
     const orch = catalog.orchestrator
     const states = orch && orch.contexts || []
     el('summary').textContent = orch
-      ? '总管已连接 · 关注 ' + states.filter(s => s.watching).length + ' 个聊天'
+      ? '总管已连接 · 关注 ' + states.filter(s => s.watching).length + ' 个聊天 · ' + defaultLine()
       : '总管未运行：' + (catalog.statusError || '请启动 wechat-bro 服务')
+    const unloaded = catalog.unloaded || []
     fill('contacts', [
       ...catalog.contacts.map(name => ({value:name,label:name === 'filehelper' ? '文件传输助手' : name})),
-      ...catalog.rooms.map(name => ({value:name,label:'[群] ' + name}))
-    ],'选择联系人或群')
+      ...catalog.rooms.map(name => ({value:name,label:'[群] ' + name})),
+      ...unloaded.map(item => ({value:item.name,label:(item.isRoom ? '[群] ' : '') + item.name + ' · 网页未加载'}))
+    ],'选择联系人或群（共 ' + (catalog.contacts.length + catalog.rooms.length + unloaded.length) + ' 个）')
+    el('unloaded-note').hidden = !unloaded.length
+    el('unloaded-note').textContent = unloaded.length
+      ? '微信网页只加载已保存到通讯录、或最近聊过的群。标「网页未加载」的 ' + unloaded.length +
+        ' 个聊天来自本机消息记录，可以关注和设置命令行；要让网页也能主动给它们发消息，请在手机上把群「保存到通讯录」，或让群里先有一条新消息。'
+      : ''
     fill('route',catalog.agents.filter(a=>a.type!=='orchestrator').map(a=>({
       value:a.name,label:a.name+'（'+(TYPE_ZH[a.type]||a.type)+'）'
     })),'自动选择')
@@ -314,8 +332,9 @@
     syncSelect('route')
     syncSelect('mode')
     if (s) alert('当前：'+(STATE_ZH[s.state]||s.state)+' · '+(s.agent||'未分配智能体') +
-      (s.cli ? ' · 命令行 '+cliName(s.cli.name)+'（'+(SOURCE_ZH[s.cli.source]||s.cli.source)+'）' : ''))
+      (s.cli ? ' · 命令行 '+cliName(s.cli.name)+'（'+sourceText(s.cli)+'）' : ''))
     else alert('')
+    showRouteCli()
     if (cliState && el('cli-scope').value === 'contact') showCli()
   }
   function cleanRoutingName(value) {
@@ -475,6 +494,7 @@
       }
       if(state) args.state=state
       await request('control',args)
+      if (command === 'watch') await saveRouteCli(context)
       await refresh()
     }, '已保存：'+context)
   }
@@ -505,49 +525,140 @@
     el('agent-source').textContent='你自己的智能体文件'
   },'智能体已保存'))
   // ── 命令行模板 ──────────────────────────────────────────────
+  const hasOwn = (obj, key) => !!obj && Object.prototype.hasOwnProperty.call(obj, key)
   function cliName(name) { return name === 'custom' ? '自定义' : name }
+  function choiceName(value) {
+    if (!value) return ''
+    if (cliState && (hasOwn(cliState.builtins, value) || hasOwn(cliState.templates, value))) return value
+    return '自定义'
+  }
+  function sourceText(cli) {
+    if (!cli) return ''
+    if (cli.source === 'agent' && catalog && catalog.cliDefault && catalog.cliDefault.startHarness) {
+      return '服务启动参数 --harness ' + catalog.cliDefault.startHarness
+    }
+    return SOURCE_ZH[cli.source] || cli.source
+  }
+  // The CLI a chat runs when it has no choice of its own and its agent names none.
+  function defaultChoice() {
+    if (cliState && cliState.default) return { name: choiceName(cliState.default), source: 'default' }
+    if (catalog && catalog.cliDefault) return { name: cliName(catalog.cliDefault.name), source: catalog.cliDefault.source }
+    return null
+  }
+  function defaultLine() {
+    const d = defaultChoice()
+    return d ? '默认命令行：' + d.name + '（' + sourceText(d) + '）' : '默认命令行：未知'
+  }
+  function nameOptions() {
+    const list = []
+    for (const name of Object.keys(cliState.builtins)) {
+      const item = cliState.detected.find(entry => entry.name === name)
+      const status = item && item.installed ? (name === 'pi' ? '可用（通过 npx）' : '已安装') : '未安装'
+      list.push({ value: name, label: name + ' · 内置 · ' + status })
+    }
+    for (const name of Object.keys(cliState.templates || {})) list.push({ value: name, label: name + ' · 命名模板' })
+    return list
+  }
+
+  // 聊天页的命令行选择
+  function showRouteCli() {
+    if (!cliState) return
+    const chat = selectedChat()
+    const saved = chat && cliState.contacts[chat] || ''
+    const d = defaultChoice()
+    const options = [{ value: '', label: '跟随默认' + (d ? '（当前：' + d.name + '）' : '') }, ...nameOptions()]
+    const inline = saved && !hasOwn(cliState.builtins, saved) && !hasOwn(cliState.templates, saved)
+    if (inline) options.push({ value: INLINE, label: '自定义命令（在「命令行」页编辑）' })
+    fill('route-cli', options)
+    el('route-cli').value = inline ? INLINE : saved
+    syncSelect('route-cli')
+    const s = chat && catalog && catalog.orchestrator && (catalog.orchestrator.contexts || []).find(item => item.context === chat)
+    const agent = catalog && catalog.agents.find(a => a.name === (el('route').value || (s && s.agent)))
+    let note = ''
+    if (s && s.cli) note = '现在用：' + cliName(s.cli.name) + '（' + sourceText(s.cli) + '）。'
+    else if (agent && agent.cli && !saved) note = '智能体 ' + agent.name + ' 指定了 ' + agent.cli + '。'
+    if (s && s.cli && s.cli.missing && s.cli.missing.length) note += ' 找不到模板 ' + s.cli.missing.join('、') + '，已跳过。'
+    el('route-cli-note').textContent = note + ' 顺序：聊天单独设置 > 智能体指定（cli:）> 全局默认 > 服务启动参数。'
+  }
+  async function saveRouteCli(context) {
+    if (!cliState) return
+    const value = el('route-cli').value
+    if (value === INLINE) return
+    const saved = cliState.contacts[context] || ''
+    if (value === saved) return
+    const result = await request('cli-save', { scope: 'contact', context, template: value || null, revision: cliState.revision })
+    Object.assign(cliState, { revision: result.revision, default: result.default, contacts: result.contacts, templates: result.templates })
+  }
+
+  // 命令行页
   function cliTarget() { return el('cli-scope').value === 'contact' ? selectedChat() : null }
   function cliSaved() {
     if (!cliState) return null
+    const scope = el('cli-scope').value
+    if (scope === 'default') return cliState.default || null
+    if (scope === 'template') {
+      const name = el('cli-name').value
+      return name && name !== NEW_TEMPLATE ? (cliState.templates[name] || null) : null
+    }
     const target = cliTarget()
-    if (el('cli-scope').value === 'default') return cliState.default || null
     return target && cliState.contacts[target] || null
   }
   function presetOptions() {
-    const list = [{ value: '', label: el('cli-scope').value === 'default'
-      ? '不设置 · 沿用服务启动参数（当前行为）' : '不设置 · 跟随全局默认' }]
+    const scope = el('cli-scope').value
+    const list = scope === 'template' ? [] : [{ value: '', label: scope === 'default'
+      ? '不设置 · 沿用服务启动参数（当前行为）' : '不设置 · 跟随默认' }]
     for (const item of cliState.detected) {
       const status = item.builtin
         ? (item.installed ? (item.name === 'pi' ? '可用（通过 npx）' : '已安装') : '未安装')
         : '已安装 · 需按其无头模式调整模板'
       list.push({ value: item.name, label: item.name + ' · ' + status })
     }
-    list.push({ value: CUSTOM, label: '自定义模板' })
+    if (scope !== 'template') {
+      for (const name of Object.keys(cliState.templates || {})) list.push({ value: name, label: name + ' · 命名模板' })
+    }
+    list.push({ value: CUSTOM, label: scope === 'template' ? '从空白开始' : '自定义模板' })
     return list
+  }
+  function lineOf(value) {
+    if (hasOwn(cliState.builtins, value)) return cliState.builtins[value]
+    if (hasOwn(cliState.templates, value)) return cliState.templates[value]
+    const item = cliState.detected.find(entry => entry.name === value)
+    return item ? item.template : ''
   }
   function showCli() {
     if (!cliState) return
     const scope = el('cli-scope').value
     const target = cliTarget()
+    el('cli-current').textContent = '当前' + defaultLine()
+    el('cli-name-box').hidden = scope !== 'template'
+    if (scope === 'template') {
+      fill('cli-name', [...Object.keys(cliState.templates || {}).map(name => ({ value: name, label: name })),
+        { value: NEW_TEMPLATE, label: '新建模板…' }])
+      if (!el('cli-name').value) { el('cli-name').value = Object.keys(cliState.templates || {})[0] || NEW_TEMPLATE; syncSelect('cli-name') }
+      el('cli-name-input').hidden = el('cli-name').value !== NEW_TEMPLATE
+    }
     el('cli-target').textContent = scope === 'default'
-      ? '全局默认会用于所有没有单独设置的聊天，包括文件传输助手。'
-      : (target ? '对象：' + target : '请先在「聊天」页选择联系人或群')
+      ? '全局默认会用于所有没有单独设置、智能体也没有指定的聊天，包括文件传输助手。'
+      : scope === 'template'
+        ? '命名模板可以在「聊天」页选择，也可以在智能体文件开头写 cli: 模板名。'
+        : (target ? '对象：' + target : '请先在「聊天」页选择联系人或群')
+    el('cli-preset-label').textContent = scope === 'template' ? '从已有命令行开始（可选）' : '命令行'
     fill('cli-preset', presetOptions())
     const saved = cliSaved()
-    const builtin = saved && Object.prototype.hasOwnProperty.call(cliState.builtins, saved)
-    el('cli-preset').value = !saved ? '' : (builtin ? saved : CUSTOM)
+    let preset = ''
+    if (scope === 'template') preset = CUSTOM
+    else if (saved) preset = hasOwn(cliState.builtins, saved) || hasOwn(cliState.templates, saved) ? saved : CUSTOM
+    el('cli-preset').value = preset
     syncSelect('cli-preset')
-    el('cli-text').value = !saved ? '' : (builtin ? cliState.builtins[saved] : saved)
+    el('cli-text').value = !saved ? '' : (scope === 'template' ? saved : (preset === CUSTOM ? saved : lineOf(saved)))
     el('cli-text').placeholder = '例如：my-agent --prompt-file {task-path}'
-    const fallback = cliState.default
-      ? cliName(Object.prototype.hasOwnProperty.call(cliState.builtins, cliState.default) ? cliState.default : 'custom') + '（全局默认）'
-      : '服务启动参数或智能体配置'
-    const watched = target && catalog && catalog.orchestrator && (catalog.orchestrator.contexts || []).find(item => item.context === target)
+    el('cli-clear').textContent = scope === 'template' ? '删除模板' : '恢复默认'
+    const d = defaultChoice()
     let effective
-    if (scope === 'default') effective = saved ? '所有未单独设置的聊天都会用它。' : '未设置：各聊天沿用服务启动参数或智能体配置。'
+    if (scope === 'template') effective = '保存后可在各处按名称引用。'
+    else if (scope === 'default') effective = saved ? '所有未单独设置的聊天都会用它。' : '未设置：各聊天沿用服务启动参数或智能体配置。'
     else if (saved) effective = '这个聊天会用它，不受全局默认影响。'
-    else effective = '未单独设置：这个聊天会用 ' + fallback + (watched && watched.cli && !cliState.default
-      ? '，目前是 ' + cliName(watched.cli.name) : '') + '。'
+    else effective = '未单独设置：这个聊天会用智能体指定的命令行，没有则用默认' + (d ? '（' + d.name + '）' : '') + '。'
     el('cli-effective').textContent = effective + ' 保存后，下一条消息开始生效。'
   }
   function renderCliHelp() {
@@ -568,25 +679,23 @@
     cliState = await request('cli-read')
     renderCliHelp()
     showCli()
+    showRouteCli()
   }
   el('cli-scope').addEventListener('change', showCli)
+  el('cli-name').addEventListener('change', showCli)
+  el('route').addEventListener('change', showRouteCli)
   el('cli-preset').addEventListener('change', () => {
     const value = el('cli-preset').value
     if (!cliState) return
     if (!value) el('cli-text').value = ''
-    else if (value === CUSTOM) { if (!el('cli-text').value) el('cli-text').value = '' }
-    else {
-      const item = cliState.detected.find(entry => entry.name === value)
-      el('cli-text').value = item ? item.template : ''
-    }
+    else if (value !== CUSTOM) el('cli-text').value = lineOf(value)
   })
   el('cli-text').addEventListener('input', () => {
-    // Editing a built-in line turns it into the owner's own template.
-    // Typing into an empty choice makes it a custom template too.
+    // Editing a built-in or named line turns it into the owner's own line.
     const value = el('cli-preset').value
     if (!cliState || value === CUSTOM) return
     const text = el('cli-text').value
-    const changed = value ? cliState.builtins[value] !== text : text.trim() !== ''
+    const changed = value ? lineOf(value) !== text : text.trim() !== ''
     if (changed) {
       el('cli-preset').value = CUSTOM
       syncSelect('cli-preset')
@@ -597,25 +706,37 @@
     const scope = el('cli-scope').value
     const context = cliTarget()
     if (scope === 'contact' && !context) throw Error('请先在「聊天」页选择联系人或群')
-    let template = null
-    if (!clear) {
+    const fields = { scope, context, revision: cliState.revision }
+    const text = el('cli-text').value.replace(/\s*\n\s*/g, ' ').trim()
+    if (scope === 'template') {
+      const picked = el('cli-name').value
+      const name = picked === NEW_TEMPLATE ? el('cli-name-input').value.trim() : picked
+      if (!name) throw Error('请填写模板名称')
+      if (!clear && !text) throw Error('请填写命令模板')
+      fields.name = name
+      fields.template = clear ? null : text
+    } else if (clear) fields.template = null
+    else {
       const preset = el('cli-preset').value
-      const text = el('cli-text').value.replace(/\s*\n\s*/g, ' ').trim()
-      if (preset && preset !== CUSTOM && cliState.builtins[preset] === el('cli-text').value) template = preset
-      else if (preset === '') template = null
+      if (preset === '') fields.template = null
+      else if (preset !== CUSTOM && lineOf(preset) === el('cli-text').value &&
+        (hasOwn(cliState.builtins, preset) || hasOwn(cliState.templates, preset))) fields.template = preset
       else if (!text) throw Error('请填写命令模板')
-      else template = text
+      else fields.template = text
     }
-    const result = await request('cli-save', { scope, context, template, revision: cliState.revision })
-    cliState.revision = result.revision
-    cliState.default = result.default
-    cliState.contacts = result.contacts
+    const result = await request('cli-save', fields)
+    Object.assign(cliState, { revision: result.revision, default: result.default, contacts: result.contacts, templates: result.templates })
+    if (scope === 'template') {
+      el('cli-name').value = clear ? '' : fields.name
+      el('cli-name-input').value = ''
+    }
     showCli()
+    showRouteCli()
     if (catalog) refresh().catch(() => {})
   }
   bind('cli-load',()=>attempt(loadCli,'已读取命令行设置'))
   bind('cli-save',()=>attempt(()=>saveCli(false),'命令行已保存'))
-  bind('cli-clear',()=>attempt(()=>saveCli(true),'已恢复默认'))
+  bind('cli-clear',()=>attempt(()=>saveCli(true), el('cli-scope').value === 'template' ? '模板已删除' : '已恢复默认'))
 
   function docParams() {
     return {scope:el('scope').value,kind:el('kind').value,context:el('doc-contact').value.trim()}
