@@ -24,6 +24,12 @@ const response=req=>{
     case 'agent-read': return {name:req.name,source:'bundled default',revision:'rev1',
       content:'---\nname: test-agent\ntype: room\n---\nText'}
     case 'agent-save': return {source:'user override',revision:'rev2'}
+    case 'cli-read': return {revision:'cli1',default:null,contacts:{},
+      builtins:{codex:'codex exec - < {task-path}',claude:'claude -p < {task}'},
+      detected:[{name:'codex',builtin:true,installed:true,template:'codex exec - < {task-path}'},
+        {name:'claude',builtin:true,installed:true,template:'claude -p < {task}'}],
+      placeholders:[{key:'{task-path}',zh:'任务文件的绝对路径'}]}
+    case 'cli-save': return {revision:'cli2',default:req.template,contacts:{}}
     case 'document-read': return {revision:'doc1',content:'Rule 1'}
     case 'document-save': return {revision:'doc2'}
     default: throw Error('unexpected action '+req.action)
@@ -74,7 +80,7 @@ const response=req=>{
   await trustedClick('open')
   await page.waitForFunction(()=>{
     const root=document.getElementById('wechat-bro-management').shadowRoot
-    return root.getElementById('summary').textContent.includes('Orchestrator 已连接')
+    return root.getElementById('summary').textContent.includes('总管已连接')
   },{timeout:15000})
   await page.evaluate(()=>{
     const root=document.getElementById('wechat-bro-management').shadowRoot
@@ -103,9 +109,29 @@ const response=req=>{
   await trustedClick('agent-save')
   await page.waitForFunction(()=>{
     const root=document.getElementById('wechat-bro-management').shadowRoot
-    return root.getElementById('feedback').textContent.includes('Agent 已保存')
+    return root.getElementById('feedback').textContent.includes('智能体已保存')
   },{timeout:15000})
   assert(calls.some(c=>c.action==='agent-save'&&c.content.includes('edited')))
+  await page.evaluate(()=>{
+    const root=document.getElementById('wechat-bro-management').shadowRoot
+    root.querySelector('nav button[data-tab="cli"]').click()
+  })
+  await trustedClick('cli-load')
+  await page.waitForFunction(()=>{
+    const root=document.getElementById('wechat-bro-management').shadowRoot
+    return [...root.getElementById('cli-preset').options].some(o=>o.value==='claude')
+  },{timeout:15000})
+  await page.evaluate(()=>{
+    const root=document.getElementById('wechat-bro-management').shadowRoot
+    root.getElementById('cli-preset').value='claude'
+    root.getElementById('cli-preset').dispatchEvent(new Event('change',{bubbles:true}))
+  })
+  await trustedClick('cli-save')
+  await page.waitForFunction(()=>{
+    const root=document.getElementById('wechat-bro-management').shadowRoot
+    return root.getElementById('feedback').textContent.includes('命令行已保存')
+  },{timeout:15000})
+  assert(calls.some(c=>c.action==='cli-save'&&c.scope==='default'&&c.template==='claude'))
   await page.evaluate(()=>{
     const root=document.getElementById('wechat-bro-management').shadowRoot
     root.querySelector('nav button[data-tab="docs"]').click()
@@ -128,7 +154,7 @@ const response=req=>{
   await management.mount(page)
   const count=await page.evaluate(()=>document.querySelectorAll('#wechat-bro-management').length)
   assert.equal(count,1,'UI injection must be idempotent')
-  console.log('Live WeChat UI: mount, catalog, watch, Agent save, Rules save, idempotence PASS')
+  console.log('Live WeChat UI: mount, catalog, watch, 智能体 save, CLI save, Rules save, idempotence PASS')
 })().catch(error=>{console.error(error.stack||error);process.exitCode=1})
 .finally(async()=>{
   if(browser){try{await browser.close()}catch(error){console.error('cleanup',error.message);process.exitCode=1}}

@@ -45,6 +45,9 @@
  *   {contact}      contact/chat this dispatch serves
  *   {name}         agent name
  *   {timeout}      dispatch timeout in seconds (frontmatter `timeout:`)
+ * The owner's global default and per-chat templates in
+ * `<data dir>/cli-templates.json` (WeChat UI 命令行 tab) take precedence
+ * over `harness:` and --harness; see cli-templates.js.
  * `harness: pi` (or unset) picks the built-in `npx pi` command line (thinking
  * off, no skills). There are no provider/model/thinking/skills frontmatter keys —
  * a harness wanting different flags writes its own template. `${VAR}` shell
@@ -64,6 +67,7 @@ const os = require('os')
 const { spawn } = require('child_process')
 const WebSocket = require('ws')
 const { CodexResidentAdapter } = require('./codex-resident')
+const { BUILTIN_TEMPLATES, resolveTemplate, isCodex } = require('./cli-templates')
 const { currentProfile } = require('./account')
 const WECHAT_BRO_VERSION = require('../package.json').version
 
@@ -474,27 +478,13 @@ const WORKER_CLI_CONTRACT =
     `This task belongs to WeChat account "${currentProfile()}". Its data directory is ${DATA_DIR}; wherever instructions mention ~/.wechat-bro, use that directory instead and never read or write another account's data. `) +
   'Use the local wechat-bro executable on PATH for WeChat commands; NEVER use npx wechat-bro or fetch a published npm version. Verify JSON: ok:true with data:true or data.sent:true means successful dispatch; ok:false, data:false, timeout, or data.sent:false is a failure. Only report addressed after a successful outbound action. On failed or uncertain sends, report status failed with concise error; do not blindly retry.'
 
-/** Built-in harness templates, one per supported CLI, expressed as shell
- *  command lines: each CLI's own headless/approval/session flags are baked
- *  in — provider/model/thinking are NOT frontmatter keys; a harness wanting
- *  different flags writes its own template. Everything dispatch fills per
- *  message stays a {var} placeholder. The `||` fallbacks cover a harness's
- *  "no session yet" error on resume (first message of a contact).
- *  - pi:      --session-id creates the session if missing; task via @file.
- *             `npx` so a global pi install is never required.
- *  - claude:  sessions are per-cwd (contact root), so --continue resumes this
- *             contact's last conversation; prompt via stdin.
- *  - codex:   resume --last is scoped to the cwd; `exec -` reads the prompt
- *             from stdin; --skip-git-repo-check because contact roots are not
- *             repos; full access so the agent can run wechat-bro send commands.
- *  - copilot: --continue resumes the last local session (per cwd); "$(cat …)"
- *             passes the prompt (copilot -p takes no stdin); -s keeps stdout
- *             to the agent's reply so the JSON result line parses cleanly. */
-const HARNESS_TEMPLATES = {
-  pi: 'npx pi -p --session-dir {session-dir} --session-id {session-id} --thinking off --no-skills @{task}',
-  claude: 'claude -p --dangerously-skip-permissions --continue < {task} 2>/dev/null || claude -p --dangerously-skip-permissions < {task}',
-  codex: 'codex exec resume --last --skip-git-repo-check --sandbox danger-full-access "$(cat {task-path})" 2>/dev/null || codex exec --skip-git-repo-check --sandbox danger-full-access - < {task-path}',
-  copilot: 'copilot --continue -p "$(cat {task})" --allow-all -s 2>/dev/null || copilot -p "$(cat {task})" --allow-all -s',
+/** Built-in harness templates live in cli-templates.js, which also resolves
+ *  the owner's global default and per-chat CLI templates. */
+const HARNESS_TEMPLATES = BUILTIN_TEMPLATES
+
+/** Status-safe view of a resolved CLI template (no paths beyond the line). */
+function cliSummary(resolved) {
+  return { name: resolved.builtin || 'custom', source: resolved.source, template: resolved.value }
 }
 
 /** A bare harness NAME picks its built-in template; anything else (a custom
@@ -822,7 +812,7 @@ class WatchControlManager {
       if (!['on', 'off'].includes(state)) throw new Error('resident requires on or off')
       const routed = routeAgent(this.agents, context, isRoom)
       if (!routed) throw new Error(`no routable agent for ${context}`)
-      if (state === 'on' && routed.agent.data.harness !== 'codex') throw new Error('resident mode requires the codex harness')
+      if (state === 'on' && !isCodex(resolveTemplate({ dataDir: DATA_DIR, contact: context, agentHarness: routed.agent.data.harness }))) throw new Error('resident mode requires the codex harness')
       const changed = state === 'on' ? !this.resident.has(context) : this.resident.delete(context)
       if (state === 'on') this.resident.add(context)
       else await this.hooks.onResidentOff?.(context)
@@ -978,8 +968,11 @@ function makeDispatcher({ wsSend, onEscalation, wakes = null, canDispatch = null
           ? 'wechat-orchestrator'
           : (d['session-id'] || `wechat-${sanitizeFsName(name)}`)
         d.cwd = base
+        // Per-chat template > global default > agent harness (--harness or
+        // frontmatter) > pi. Re-read per dispatch so UI edits apply next run.
+        const cli = resolveTemplate({ dataDir: DATA_DIR, contact: isOrch ? null : name, agentHarness: d.harness })
         const useResident = !!(isResident && isResident(name))
-        if (useResident && d.harness !== 'codex') throw new Error('resident mode requires the codex harness')
+        if (useResident && !isCodex(cli)) throw new Error('resident mode requires the codex harness')
         if (state) {
           state.worker = useResident ? 'resident' : 'process'
           state.session = d.sessionId
@@ -991,7 +984,7 @@ function makeDispatcher({ wsSend, onEscalation, wakes = null, canDispatch = null
 
         taskFile = path.join(base, `.task-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.md`)
 
-        const tpl = defaultHarness(d.harness)
+        const tpl = cli.template
         const timeoutS = parseInt(d.timeout, 10) || 900
         const timeoutMs = timeoutS * 1000
         const taskRef = path.basename(taskFile)
@@ -1000,7 +993,7 @@ function makeDispatcher({ wsSend, onEscalation, wakes = null, canDispatch = null
         }))
 
         const label = `${d.name} ← ${name}`
-        log('dispatch', label, d.sessionId)
+        log('dispatch', label, d.sessionId, `cli=${cli.builtin || 'custom'} (${cli.source})`)
         const startedAt = Date.now()
 
         if (d.notify && !isOrch && !isWake && msg.from !== 'me' && !opts.recordOnly) {
@@ -1266,6 +1259,7 @@ async function runOrchestrator({ port = 9231, embedded = false } = {}) {
       ...state,
       agent: routed ? routed.agent.data.name : null,
       mode: routed ? (routed.assistant ? 'assistant' : 'maintainer') : null,
+      cli: routed ? cliSummary(resolveTemplate({ dataDir: DATA_DIR, contact: context, agentHarness: routed.agent.data.harness })) : null,
       worker: task && task.worker,
       session: task && task.session,
       task,

@@ -112,7 +112,8 @@ For custom clients, use the unchanged WebSocket interface:
 ## Management inside WeChat Web
 
 With the daemon running, open its managed WeChat tab in WebHelm. The
-floating AI launcher at upper-right opens three settings tabs:
+floating AI 助手 launcher at upper-right opens four settings tabs (the
+whole panel is in Chinese):
 
 - Chats: select a contact/room, assign a routable Agent, set maintainer or
   assistant mode, watch/unwatch or pause/resume. Watch uses the existing
@@ -120,6 +121,13 @@ floating AI launcher at upper-right opens three settings tabs:
 - Agents: read and edit description/prompt Markdown. Bundled Agent files
   are never edited; Save creates an override. Routing and harness metadata
   use the established management workflow.
+- 命令行 (CLI): pick which agent CLI answers. Set a global default and an
+  optional per-chat override, either a built-in (`pi`, `claude`, `codex`,
+  `copilot`) or a one-line template with `{task}` / `{task-path}` /
+  `{contact}` / `{cwd}` / `{session-id}` ... placeholders. CLIs found on PATH
+  (including others such as `dsh`, `gemini`, `hermes`) are offered. Stored in
+  `~/.wechat-bro/cli-templates.json`; order is per-chat, then default, then
+  `--harness` / agent `harness:`, then `pi`. Without the file nothing changes.
 - Rules/Memory: edit global or contact-specific Markdown with explicit
   Load/Save and stale-write conflict protection.
 

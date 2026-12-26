@@ -137,6 +137,29 @@ custom harness command template 可以使用：
 harness: codex exec resume {session-id} < {task-path}
 ```
 
+### 全局默认与每个聊天的命令行模板
+
+主人可以在微信网页的「AI 助手 → 命令行」页设置，或直接编辑
+`~/.wechat-bro/cli-templates.json`：
+
+```json
+{
+  "default": "claude",
+  "contacts": { "Alice": "codex", "三人组": "dsh run {task-path}" }
+}
+```
+
+值可以是内置名称（`pi`、`claude`、`codex`、`copilot`），也可以是带上表占位符的一行命令（必须包含
+`{task}` 或 `{task-path}`）。每次 dispatch 按以下顺序取第一个：
+
+1. `contacts[<聊天名>]`；
+2. `default`（也用于文件传输助手的总管任务）；
+3. `start --harness`（仍覆盖所有 agent）或 agent frontmatter 的 `harness:`；
+4. `pi`。
+
+没有这个文件时行为与以前完全一致。文件每条消息重新读取，保存后下一条消息生效。`resident`
+只在最终生效的是内置 `codex` 时可用。`status` 的每个 context 带 `cli: {name, source}`。
+
 ## Harness dispatch contract
 
 每个 contact task 都应满足：
@@ -161,7 +184,7 @@ pending wake/escalation。两类命令幂等。
 常驻 Codex turn；`pause off` 只在下一条消息或 wake 到来时惰性恢复。重启后 pause 消失，
 并按持久 watch 配置恢复路由。
 
-`resident <context> on|off` 也是 runtime-only，只允许 `harness: codex`。启用后，一个
+`resident <context> on|off` 也是 runtime-only，只允许最终生效的命令行是 `codex`。启用后，一个
 长期存活的 `codex app-server --stdio` 进程只初始化一次；每个 context 复用一个
 `thread/start`，每条消息使用一个 `turn/start`。关闭 resident 或 `unwatch` 会释放该
 context 的 thread/turn。非 Codex harness 会直接报错。

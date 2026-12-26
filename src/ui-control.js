@@ -8,10 +8,11 @@ const os = require('os')
 const crypto = require('crypto')
 const WebSocket = require('ws')
 const { loadAgents, parseFrontmatter, sanitizeFsName } = require('./orchestrator')
+const cliTemplates = require('./cli-templates')
 
 const MAX_TEXT = 64 * 1024
 const MAX_REQUEST = 70 * 1024
-const UI_ACTIONS = new Set(['catalog', 'control', 'agent-read', 'agent-save', 'document-read', 'document-save'])
+const UI_ACTIONS = new Set(['catalog', 'control', 'agent-read', 'agent-save', 'document-read', 'document-save', 'cli-read', 'cli-save'])
 const CONTROL_ACTIONS = new Set(['watch', 'unwatch', 'pause', 'resident'])
 
 function revision(text) {
@@ -19,20 +20,20 @@ function revision(text) {
 }
 function requireName(value, field) {
   if (typeof value !== 'string' || !value.trim() || value.length > 160 || /[\u0000-\u001f]/.test(value)) {
-    throw new Error(field + ' must be a non-empty exact name')
+    throw new Error(field + '名称不能为空，且必须是准确的名字')
   }
   return value
 }
 function forbidSymlinks(target, boundary) {
   const base = path.resolve(boundary)
   const resolved = path.resolve(target)
-  if (resolved !== base && !resolved.startsWith(base + path.sep)) throw new Error('invalid document path')
+  if (resolved !== base && !resolved.startsWith(base + path.sep)) throw new Error('文档路径无效')
   // Ignore absent future descendants. Existing symlink components are rejected.
   let current = base
-  if (fs.existsSync(current) && fs.lstatSync(current).isSymbolicLink()) throw new Error('symlink data directory refused')
+  if (fs.existsSync(current) && fs.lstatSync(current).isSymbolicLink()) throw new Error('数据目录是符号链接，已拒绝')
   for (const part of path.relative(base, resolved).split(path.sep).filter(Boolean)) {
     current = path.join(current, part)
-    if (fs.existsSync(current) && fs.lstatSync(current).isSymbolicLink()) throw new Error('symlink document path refused')
+    if (fs.existsSync(current) && fs.lstatSync(current).isSymbolicLink()) throw new Error('文档路径包含符号链接，已拒绝')
   }
 }
 function writeAtomic(file, content) {
@@ -48,7 +49,7 @@ function writeAtomic(file, content) {
 }
 function readVersion(file) {
   if (fs.existsSync(file) && fs.statSync(file).size > MAX_TEXT) {
-    throw new Error('Document exceeds 64 KiB and cannot be edited from WeChat UI')
+    throw new Error('文档超过 64 KiB，无法在微信界面中编辑')
   }
   const content = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : ''
   return { content, revision: revision(content) }
@@ -69,18 +70,42 @@ function daemonRequest(port, request, timeout = 9000) {
       try { ws.close() } catch {}
       error ? reject(error) : resolve(data)
     }
-    const timer = setTimeout(() => finish(new Error('WeChat service timed out')), timeout)
+    const timer = setTimeout(() => finish(new Error('微信服务响应超时')), timeout)
     ws.once('open', () => ws.send(JSON.stringify({ ...request, id })))
     ws.on('message', raw => {
       let msg
       try { msg = JSON.parse(raw.toString()) } catch { return }
       if (msg.id !== id) return
       if (msg.ok) finish(null, msg.data)
-      else finish(new Error(msg.error || 'WeChat command failed'))
+      else finish(new Error(msg.error || '微信命令执行失败'))
     })
-    ws.once('error', error => finish(new Error('WeChat daemon unavailable: ' + error.message)))
-    ws.once('close', () => { if (!done) finish(new Error('WeChat daemon disconnected')) })
+    ws.once('error', error => finish(new Error('微信服务不可用：' + error.message)))
+    ws.once('close', () => { if (!done) finish(new Error('微信服务连接已断开')) })
   })
+}
+
+// Messages from the daemon/orchestrator are English; the owner's UI is
+// Chinese. Known ones are translated, anything else passes through.
+const ZH_ERRORS = [
+  [/^(.+) is not being watched$/, (m, c) => '「' + c + '」还没有被关注'],
+  [/^no routable agent for (.+)$/, (m, c) => '没有可用于「' + c + '」的 Agent'],
+  [/^agent not found or not routable: (.+)$/, (m, a) => '找不到可用的 Agent：' + a],
+  [/^resident mode requires the codex harness$/, () => '常驻模式只支持 Codex 命令行'],
+  [/^mode must be maintainer or assistant$/, () => '模式只能是自动维护或助手'],
+  [/^(pause|resident) requires on or off$/, () => '开关参数只能是开或关'],
+  [/^context is required/, () => '请先选择聊天（文件传输助手由总管固定管理）'],
+  [/^orchestrator request timed out/, () => '总管没有响应：请确认 wechat-bro 服务正在运行'],
+  [/^orchestrator request rejected$/, () => '总管拒绝了这个请求'],
+  [/^timeout$/, () => '请求超时'],
+  [/^invalid json$/, () => '请求格式无效'],
+]
+function zhError(message) {
+  const text = String(message || '')
+  for (const [pattern, render] of ZH_ERRORS) {
+    const match = pattern.exec(text)
+    if (match) return render(...match)
+  }
+  return text
 }
 
 function createUiController({
@@ -88,21 +113,22 @@ function createUiController({
   port = 9231,
   send = request => daemonRequest(port, request),
   agents = loadAgents,
+  detect = () => cliTemplates.detectClis(process.env.PATH),
 } = {}) {
   dataDir = path.resolve(dataDir)
   const agentDir = path.join(dataDir, 'agents')
 
   function agentByName(name) {
-    requireName(name, 'Agent')
+    requireName(name, 'Agent ')
     const match = agents().find(agent => agent.data.name === name)
-    if (!match) throw new Error('Agent not found: ' + name)
+    if (!match) throw new Error('找不到 Agent：' + name)
     return match
   }
 
   function editableAgentPath(agent) {
     const name = agent.data.name
     if (!/^[\p{L}\p{N}_.-]{1,80}$/u.test(name) || name === '.' || name === '..') {
-      throw new Error('Agent name cannot be safely used as a filename')
+      throw new Error('Agent 名称不能安全地用作文件名')
     }
     // Preserve the actual user's filename (.md and .agent.md both load).
     // Writing a second same-name override gives ambiguous loader precedence.
@@ -114,19 +140,19 @@ function createUiController({
   }
 
   function getDocFile(req) {
-    if (!['rules', 'memory'].includes(req.kind)) throw new Error('unsupported document type')
-    if (!['global', 'contact'].includes(req.scope)) throw new Error('unsupported document scope')
+    if (!['rules', 'memory'].includes(req.kind)) throw new Error('不支持的文档类型')
+    if (!['global', 'contact'].includes(req.scope)) throw new Error('不支持的文档范围')
     if (req.scope === 'global') return path.join(dataDir, req.kind + '.md')
-    const context = requireName(req.context, 'Contact')
-    if (context === 'filehelper' || context === 'me') throw new Error('use global settings for system chats')
+    const context = requireName(req.context, '联系人或群')
+    if (context === 'filehelper' || context === 'me') throw new Error('系统聊天请使用全局设置')
     return path.join(dataDir, 'contacts', sanitizeFsName(context), req.kind + '.md')
   }
 
   async function handle(req) {
     if (!req || typeof req !== 'object' || Array.isArray(req) || !UI_ACTIONS.has(req.action)) {
-      throw new Error('unsupported WeChat UI operation')
+      throw new Error('不支持的微信界面操作')
     }
-    if (Buffer.byteLength(JSON.stringify(req), 'utf8') > MAX_REQUEST) throw new Error('UI request too large')
+    if (Buffer.byteLength(JSON.stringify(req), 'utf8') > MAX_REQUEST) throw new Error('请求内容过大')
 
     if (req.action === 'catalog') {
       const [status, contacts, rooms] = await Promise.allSettled([
@@ -135,13 +161,14 @@ function createUiController({
         send({ cmd: 'rooms' }),
       ])
       const agentList = agents().map(({ data }) => ({
-        name: data.name, type: data.type || 'contact', harness: data.harness || 'pi',
+        name: data.name, type: data.type || 'contact',
       }))
       return {
         orchestrator: status.status === 'fulfilled' && status.value.orchestrator ? {
           contexts: (status.value.orchestrator.contexts || []).map(item => ({
             context: item.context, state: item.state, watching: !!item.watching,
             agent: item.agent || null, mode: item.mode || null,
+            cli: item.cli ? { name: item.cli.name, source: item.cli.source } : null,
           })),
         } : null,
         statusError: status.status === 'rejected' ? status.reason.message : null,
@@ -155,21 +182,21 @@ function createUiController({
       }
     }
     if (req.action === 'control') {
-      if (!CONTROL_ACTIONS.has(req.command)) throw new Error('unsupported control command')
-      const context = requireName(req.context, 'Contact')
-      if (context === 'me' || context === 'filehelper') throw new Error('system chats cannot be managed')
+      if (!CONTROL_ACTIONS.has(req.command)) throw new Error('不支持的控制命令')
+      const context = requireName(req.context, '联系人或群')
+      if (context === 'me' || context === 'filehelper') throw new Error('系统聊天不能在这里管理')
       const command = { cmd: req.command, context }
       if (req.command === 'watch') {
-        if (!['maintainer', 'assistant'].includes(req.mode)) throw new Error('invalid watch mode')
+        if (!['maintainer', 'assistant'].includes(req.mode)) throw new Error('关注模式无效')
         command.mode = req.mode
         if (req.agent) {
           const agent = agentByName(req.agent)
-          if (agent.data.type === 'orchestrator') throw new Error('orchestrator Agent cannot watch contacts')
+          if (agent.data.type === 'orchestrator') throw new Error('总管 Agent 不能用于关注联系人')
           command.agent = agent.data.name
         }
       }
       if (req.command === 'pause' || req.command === 'resident') {
-        if (!['on', 'off'].includes(req.state)) throw new Error('invalid toggle')
+        if (!['on', 'off'].includes(req.state)) throw new Error('开关参数无效')
         command.state = req.state
       }
       return send(command)
@@ -184,21 +211,21 @@ function createUiController({
     }
     if (req.action === 'agent-save') {
       const agent = agentByName(req.name)
-      if (typeof req.content !== 'string' || Buffer.byteLength(req.content, 'utf8') > MAX_TEXT) throw new Error('Agent Markdown exceeds 64 KiB')
+      if (typeof req.content !== 'string' || Buffer.byteLength(req.content, 'utf8') > MAX_TEXT) throw new Error('Agent 文件超过 64 KiB')
       const target = editableAgentPath(agent)
       const current = readVersion(agent.path)
-      if (req.revision !== current.revision) throw new Error('Agent changed since opened; reload before saving')
+      if (req.revision !== current.revision) throw new Error('Agent 在打开后已被修改，请重新读取后再保存')
       const previous = parseFrontmatter(current.content).data
       const next = parseFrontmatter(req.content)
       if (next.data.name !== previous.name || next.data.type !== previous.type) {
-        throw new Error('Agent name/type cannot be changed in the WeChat UI')
+        throw new Error('不能在微信界面中修改 Agent 的名称或类型')
       }
       // Harness, cwd, routing and permission-affecting metadata must use the
       // existing, validated orchestration controls or filehelper workflow.
       for (const key of new Set([...Object.keys(previous), ...Object.keys(next.data)])) {
         if (key === 'description') continue
         if (JSON.stringify(previous[key]) !== JSON.stringify(next.data[key])) {
-          throw new Error('Agent field ' + key + ' is read-only here; use Chats or filehelper')
+          throw new Error('Agent 字段 ' + key + ' 在这里只读；路由请在「聊天」页调整，命令行请在「命令行」页设置')
         }
       }
       writeAtomic(target, req.content)
@@ -209,13 +236,39 @@ function createUiController({
       forbidSymlinks(file, dataDir)
       const existing = readVersion(file)
       if (req.action === 'document-read') return existing
-      if (typeof req.content !== 'string' || Buffer.byteLength(req.content, 'utf8') > MAX_TEXT) throw new Error('Document exceeds 64 KiB')
-      if (req.revision !== existing.revision) throw new Error('Document changed since opened; reload before saving')
+      if (typeof req.content !== 'string' || Buffer.byteLength(req.content, 'utf8') > MAX_TEXT) throw new Error('文档超过 64 KiB')
+      if (req.revision !== existing.revision) throw new Error('文档在打开后已被修改，请重新读取后再保存')
       writeAtomic(file, req.content)
       return { revision: revision(req.content) }
     }
-    throw new Error('unsupported UI action')
+    if (req.action === 'cli-read') {
+      forbidSymlinks(path.join(dataDir, cliTemplates.FILE_NAME), dataDir)
+      const { text, settings } = cliTemplates.readRaw(dataDir)
+      return {
+        revision: cliTemplates.revision(text),
+        default: settings.default,
+        contacts: settings.contacts,
+        detected: detect().map(item => ({ name: item.name, builtin: item.builtin, installed: item.installed, template: item.template })),
+        builtins: cliTemplates.BUILTIN_TEMPLATES,
+        placeholders: cliTemplates.PLACEHOLDERS,
+      }
+    }
+    if (req.action === 'cli-save') {
+      if (!['default', 'contact'].includes(req.scope)) throw new Error('不支持的范围')
+      let context = null
+      if (req.scope === 'contact') {
+        context = requireName(req.context, '联系人或群')
+        if (context === 'me' || context === 'filehelper') throw new Error('文件传输助手使用全局默认命令行')
+      }
+      if (typeof req.revision !== 'string') throw new Error('请先读取命令行设置')
+      forbidSymlinks(path.join(dataDir, cliTemplates.FILE_NAME), dataDir)
+      const saved = cliTemplates.saveTemplate(dataDir, {
+        scope: req.scope, context, template: req.template, expectedRevision: req.revision,
+      })
+      return { revision: saved.revision, default: saved.settings.default, contacts: saved.settings.contacts }
+    }
+    throw new Error('不支持的界面操作')
   }
-  return { handle }
+  return { handle: req => handle(req).catch(error => { throw new Error(zhError(error.message)) }) }
 }
-module.exports = { createUiController, daemonRequest, revision }
+module.exports = { createUiController, daemonRequest, revision, zhError }
