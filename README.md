@@ -121,13 +121,17 @@ whole panel is in Chinese):
 - Agents: read and edit description/prompt Markdown. Bundled Agent files
   are never edited; Save creates an override. Routing and harness metadata
   use the established management workflow.
-- 命令行 (CLI): pick which agent CLI answers. Set a global default and an
-  optional per-chat override, either a built-in (`pi`, `claude`, `codex`,
-  `copilot`) or a one-line template with `{task}` / `{task-path}` /
-  `{contact}` / `{cwd}` / `{session-id}` ... placeholders. CLIs found on PATH
-  (including others such as `dsh`, `gemini`, `hermes`) are offered. Stored in
-  `~/.wechat-bro/cli-templates.json`; order is per-chat, then default, then
-  `--harness` / agent `harness:`, then `pi`. Without the file nothing changes.
+- 命令行 (CLI): shows the current default CLI; set the global default and
+  named templates (one-line commands with `{task}` / `{task-path}` /
+  `{contact}` / `{cwd}` / `{session-id}` ... placeholders). CLIs found on PATH
+  (including others such as `dsh`, `gemini`, `hermes`) are offered. The Chats
+  tab picks the CLI per chat. Stored in `~/.wechat-bro/cli-templates.json`, also
+  managed with `wechat-bro cli list|define|set|set-default|unset|resolve`; an
+  agent md can name a template with `cli: <name>`. Order: per chat, agent
+  `cli:`, default, `--harness` / agent `harness:`, `pi`. Without the file
+  nothing changes.
+- Chats WeChat Web has not loaded (groups not saved to contacts) are added
+  from the local message log, marked 网页未加载.
 - Rules/Memory: edit global or contact-specific Markdown with explicit
   Load/Save and stale-write conflict protection.
 

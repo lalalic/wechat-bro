@@ -597,6 +597,15 @@ Modes:
 
   exit                         Stop orchestrator, then daemon (graceful).
 
+  cli [list|detect|resolve|define|remove|set-default|clear-default|set|unset]
+                               Choose which agent CLI answers each chat (local,
+                               no daemon needed; next message picks it up):
+                                 cli define <name> '<template with {task-path}>'
+                                 cli set-default <name>   cli set <chat> <name>
+                                 cli unset <chat>         cli resolve <chat>
+                               Order: per chat > agent md cli: > default >
+                               --harness / agent harness: > pi.
+
 Commands:
   contacts                     List individual contacts (names only)
   rooms                        List group chats (names only)
@@ -646,6 +655,19 @@ async function main() {
     try { version = require('../package.json').version } catch {}
     process.stdout.write(version + '\n')
     process.exit(0)
+  }
+
+  // `cli` manages CLI templates locally (no daemon needed).
+  if (argv[0] === 'cli') {
+    const { runCliCommand } = require('./cli-command')
+    try {
+      const data = runCliCommand(argv.slice(1), { dataDir: DATA_DIR })
+      process.stdout.write(JSON.stringify({ ok: true, data }, null, argv.includes('--pretty') ? 2 : 0) + '\n')
+    } catch (error) {
+      process.stdout.write(JSON.stringify({ ok: false, error: error.message }) + '\n')
+      process.exitCode = 1
+    }
+    return
   }
 
   if (argv[0] === 'doctor') {

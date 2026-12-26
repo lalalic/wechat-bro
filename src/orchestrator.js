@@ -18,6 +18,8 @@
  *   harness: pi               # named harness (pi default; claude/codex/copilot
  *                             # built in) or a shell command template with
  *                             # {var} placeholders — see below
+ *   cli: claude-fast          # named CLI template (cli-templates.json); beats
+ *                             # the global default and --harness
  *   session-id: wechat-alice  # default: wechat-<sanitized contact>
  *   session-dir: ~/.wechat-bro/contacts/Alice/session
  *   cwd: ~/.wechat-bro/contacts/Alice
@@ -47,7 +49,8 @@
  *   {timeout}      dispatch timeout in seconds (frontmatter `timeout:`)
  * The owner's global default and per-chat templates in
  * `<data dir>/cli-templates.json` (WeChat UI 命令行 tab) take precedence
- * over `harness:` and --harness; see cli-templates.js.
+ * over `harness:` and --harness, and `cli: <template name>` in frontmatter
+ * picks a named template for that agent; see cli-templates.js.
  * `harness: pi` (or unset) picks the built-in `npx pi` command line (thinking
  * off, no skills). There are no provider/model/thinking/skills frontmatter keys —
  * a harness wanting different flags writes its own template. `${VAR}` shell
@@ -67,7 +70,7 @@ const os = require('os')
 const { spawn } = require('child_process')
 const WebSocket = require('ws')
 const { CodexResidentAdapter } = require('./codex-resident')
-const { BUILTIN_TEMPLATES, resolveTemplate, isCodex } = require('./cli-templates')
+const { BUILTIN_TEMPLATES, resolveTemplate, isCodex, displayName } = require('./cli-templates')
 const { currentProfile } = require('./account')
 const WECHAT_BRO_VERSION = require('../package.json').version
 
@@ -484,7 +487,7 @@ const HARNESS_TEMPLATES = BUILTIN_TEMPLATES
 
 /** Status-safe view of a resolved CLI template (no paths beyond the line). */
 function cliSummary(resolved) {
-  return { name: resolved.builtin || 'custom', source: resolved.source, template: resolved.value }
+  return { name: displayName(resolved), source: resolved.source, template: resolved.value, missing: resolved.missing }
 }
 
 /** A bare harness NAME picks its built-in template; anything else (a custom
@@ -812,7 +815,7 @@ class WatchControlManager {
       if (!['on', 'off'].includes(state)) throw new Error('resident requires on or off')
       const routed = routeAgent(this.agents, context, isRoom)
       if (!routed) throw new Error(`no routable agent for ${context}`)
-      if (state === 'on' && !isCodex(resolveTemplate({ dataDir: DATA_DIR, contact: context, agentHarness: routed.agent.data.harness }))) throw new Error('resident mode requires the codex harness')
+      if (state === 'on' && !isCodex(resolveTemplate({ dataDir: DATA_DIR, contact: context, agentHarness: routed.agent.data.harness, agentCli: routed.agent.data.cli }))) throw new Error('resident mode requires the codex harness')
       const changed = state === 'on' ? !this.resident.has(context) : this.resident.delete(context)
       if (state === 'on') this.resident.add(context)
       else await this.hooks.onResidentOff?.(context)
@@ -968,9 +971,10 @@ function makeDispatcher({ wsSend, onEscalation, wakes = null, canDispatch = null
           ? 'wechat-orchestrator'
           : (d['session-id'] || `wechat-${sanitizeFsName(name)}`)
         d.cwd = base
-        // Per-chat template > global default > agent harness (--harness or
-        // frontmatter) > pi. Re-read per dispatch so UI edits apply next run.
-        const cli = resolveTemplate({ dataDir: DATA_DIR, contact: isOrch ? null : name, agentHarness: d.harness })
+        // Per-chat choice > agent `cli:` > global default > agent harness
+        // (--harness or frontmatter) > pi. Re-read per dispatch so UI edits apply next run.
+        const cli = resolveTemplate({ dataDir: DATA_DIR, contact: isOrch ? null : name, agentHarness: d.harness, agentCli: d.cli })
+        if (cli.missing.length) log('cli template not defined, skipped:', cli.missing.join(', '))
         const useResident = !!(isResident && isResident(name))
         if (useResident && !isCodex(cli)) throw new Error('resident mode requires the codex harness')
         if (state) {
@@ -993,7 +997,7 @@ function makeDispatcher({ wsSend, onEscalation, wakes = null, canDispatch = null
         }))
 
         const label = `${d.name} ← ${name}`
-        log('dispatch', label, d.sessionId, `cli=${cli.builtin || 'custom'} (${cli.source})`)
+        log('dispatch', label, d.sessionId, `cli=${displayName(cli)} (${cli.source})`)
         const startedAt = Date.now()
 
         if (d.notify && !isOrch && !isWake && msg.from !== 'me' && !opts.recordOnly) {
@@ -1259,7 +1263,7 @@ async function runOrchestrator({ port = 9231, embedded = false } = {}) {
       ...state,
       agent: routed ? routed.agent.data.name : null,
       mode: routed ? (routed.assistant ? 'assistant' : 'maintainer') : null,
-      cli: routed ? cliSummary(resolveTemplate({ dataDir: DATA_DIR, contact: context, agentHarness: routed.agent.data.harness })) : null,
+      cli: routed ? cliSummary(resolveTemplate({ dataDir: DATA_DIR, contact: context, agentHarness: routed.agent.data.harness, agentCli: routed.agent.data.cli })) : null,
       worker: task && task.worker,
       session: task && task.session,
       task,
@@ -1289,10 +1293,16 @@ async function runOrchestrator({ port = 9231, embedded = false } = {}) {
         startedAt: new Date(controls.startedAt).toISOString(),
         uptimeSeconds: Math.round((Date.now() - controls.startedAt) / 1000),
         agentCount: agents.length,
+        // What a chat with no per-chat choice and no agent `cli:` runs.
+        cli: {
+          default: cliSummary(resolveTemplate({ dataDir: DATA_DIR, contact: null, agentHarness: cliHarness || null })),
+          startHarness: cliHarness || null,
+        },
         agents: agents.map(({ data }) => ({
           name: data.name,
           type: data.type || 'contact',
           harness: data.harness || 'pi',
+          cli: data.cli || null,
           contacts: contactList(data),
           contactsAssistant: contactList(data, 'contacts-assistant'),
         })),

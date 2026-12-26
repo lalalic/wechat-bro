@@ -111,7 +111,8 @@ Alice-specific instructions...
 - `contacts`：maintainer mode 关注的精确联系人名；
 - `contacts-assistant`：assistant-managed mode 关注的精确联系人名；
 - `type`：`contact`、`room` 或 `orchestrator`；
-- `harness`：内置 harness 名称或 custom command template；
+- `harness`：内置 harness 名称或 custom command template（会被 `start --harness` 覆盖）；
+- `cli`：命名命令行模板的名称，优先于全局默认和 `--harness`；
 - `session-id`、`session-dir`、`cwd`、`timeout`、`notify`：dispatch 控制。
 
 `type: orchestrator` 使用 data directory 下固定的 orchestrator cwd/session path。
@@ -144,21 +145,26 @@ harness: codex exec resume {session-id} < {task-path}
 
 ```json
 {
+  "templates": { "claude-fast": "claude -p --model haiku < {task}" },
   "default": "claude",
-  "contacts": { "Alice": "codex", "三人组": "dsh run {task-path}" }
+  "contacts": { "Alice": "codex", "三人组": "claude-fast", "Work": "dsh run {task-path}" }
 }
 ```
 
-值可以是内置名称（`pi`、`claude`、`codex`、`copilot`），也可以是带上表占位符的一行命令（必须包含
-`{task}` 或 `{task-path}`）。每次 dispatch 按以下顺序取第一个：
+`templates` 里是命名模板（名称：字母、数字、`_ . -`，最多 40 个字符，不能和内置名重名；值必须是含
+`{task}` 或 `{task-path}` 的一行命令）。`default` 和 `contacts` 的值可以是内置名称（`pi`、`claude`、
+`codex`、`copilot`）、命名模板名，或直接写一行命令。agent frontmatter 的 `cli:` 只能写名称。
+每次 dispatch 按以下顺序取第一个有效的：
 
 1. `contacts[<聊天名>]`；
-2. `default`（也用于文件传输助手的总管任务）；
-3. `start --harness`（仍覆盖所有 agent）或 agent frontmatter 的 `harness:`；
-4. `pi`。
+2. agent frontmatter `cli: <名称>`；
+3. `default`（也用于文件传输助手的总管任务）；
+4. `start --harness`（仍覆盖所有 agent）或 agent frontmatter 的 `harness:`；
+5. `pi`。
 
-没有这个文件时行为与以前完全一致。文件每条消息重新读取，保存后下一条消息生效。`resident`
-只在最终生效的是内置 `codex` 时可用。`status` 的每个 context 带 `cli: {name, source}`。
+未定义的名称会被跳过并记入 `missing`，不会当成 shell 命令执行；正被默认或聊天引用的命名模板不能删除。
+用 `wechat-bro cli …` 修改（见 SKILL.md），或直接编辑文件。没有这个文件、也没有 `cli:` 时行为与以前完全一致。文件每条消息重新读取，保存后下一条消息生效。`resident`
+只在最终生效的是内置 `codex` 时可用。`status` 的每个 context 带 `cli: {name, source, missing}`（source：`contact`、`agent-cli`、`default`、`agent`、`builtin`），`orchestrator.cli.default` 是当前默认，`orchestrator.cli.startHarness` 是 `--harness` 的值。
 
 ## Harness dispatch contract
 

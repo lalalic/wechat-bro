@@ -3,27 +3,35 @@
 /**
  * cli-templates.js — which AI CLI answers each chat.
  *
- * A CLI template is a shell command line with `{var}` placeholders (see
- * PLACEHOLDERS) or the bare NAME of a built-in template (BUILTIN_TEMPLATES).
- * The owner sets them in `<data dir>/cli-templates.json`, usually from the
- * WeChat UI (命令行 tab):
+ * A CLI template is a one-line shell command with `{var}` placeholders (see
+ * PLACEHOLDERS). It is referred to by NAME: a built-in (BUILTIN_TEMPLATES) or
+ * one the owner defines under `templates`. The owner sets them in
+ * `<data dir>/cli-templates.json` — from the WeChat UI (命令行 tab), or with
+ * `wechat-bro cli …` — and an agent md can name one with `cli: <name>`:
  *
  *   {
+ *     "templates": {                              // named templates, optional
+ *       "claude-fast": "claude -p --model haiku < {task}"
+ *     },
  *     "default": "claude",                       // global default, optional
  *     "contacts": {                               // per chat, optional
  *       "Alice": "codex",
- *       "Family": "my-agent --prompt-file {task-path}"
+ *       "Family": "claude-fast",
+ *       "Work": "my-agent --prompt-file {task-path}"   // inline line also OK
  *     }
  *   }
  *
  * Resolution for one dispatch, first match wins:
- *   1. contacts[<chat>]          per-chat template
- *   2. default                   global default template
- *   3. the agent's harness       `start --harness <name>` (which overrides
+ *   1. contacts[<chat>]          per-chat choice
+ *   2. agent md `cli: <name>`    the agent asks for a named template
+ *   3. default                   global default
+ *   4. the agent's harness       `start --harness <name>` (which overrides
  *                                every agent, as before) or the agent md's
  *                                `harness:` frontmatter
- *   4. pi
- * With no file, behaviour is exactly what it was before this file existed.
+ *   5. pi
+ * A name that is not defined is skipped (and reported as `missing`), so a
+ * deleted template never runs as a shell command. With no file and no
+ * `cli:` key, behaviour is exactly what it was before this file existed.
  * The file is re-read on every dispatch, so changes apply to the next message.
  */
 
@@ -73,6 +81,18 @@ const PLACEHOLDERS = [
 
 function file(dataDir) { return path.join(dataDir, FILE_NAME) }
 
+const has = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key)
+
+/** A template name: letters, digits, `_` `.` `-`, up to 40 characters. */
+function isName(value) {
+  return typeof value === 'string' && /^[\p{L}\p{N}_.-]{1,40}$/u.test(value)
+}
+
+/** True when a value is a command line rather than a name. */
+function isLine(value) {
+  return typeof value === 'string' && /\{task(-path)?\}/.test(value)
+}
+
 function revision(text) {
   return crypto.createHash('sha256').update(text).digest('hex')
 }
@@ -97,39 +117,63 @@ function readRaw(dataDir) {
       if (clean) contacts[name] = clean
     }
   }
-  return { text, settings: { default: cleanTemplate(data.default), contacts } }
+  const templates = {}
+  if (data.templates && typeof data.templates === 'object' && !Array.isArray(data.templates)) {
+    for (const [name, tpl] of Object.entries(data.templates)) {
+      const clean = cleanTemplate(tpl)
+      if (clean && isName(name) && !Object.prototype.hasOwnProperty.call(BUILTIN_TEMPLATES, name)) templates[name] = clean
+    }
+  }
+  return { text, settings: { default: cleanTemplate(data.default), contacts, templates } }
 }
 
 function loadSettings(dataDir) { return readRaw(dataDir).settings }
 
-/** Expand a bare built-in name to its command line; anything else (a custom
- *  template) passes through. */
-function expandTemplate(value) {
-  return BUILTIN_TEMPLATES[value] || value
+/** Look one value up: a built-in name, a named template, or an inline line.
+ *  Returns null for a name that is not defined. */
+function lookup(value, templates = {}) {
+  if (has(BUILTIN_TEMPLATES, value)) return { builtin: value, named: null, template: BUILTIN_TEMPLATES[value] }
+  if (has(templates, value)) return { builtin: null, named: value, template: templates[value] }
+  if (isLine(value)) return { builtin: null, named: null, template: value }
+  return null
+}
+
+/** Expand a name to its command line; an inline line passes through. */
+function expandTemplate(value, templates = {}) {
+  const found = lookup(value, templates)
+  return found ? found.template : value
 }
 
 /** The effective template for one dispatch. `agentHarness` is the agent's
- *  `harness` after any `--harness` flag was applied. `contact` is null for
- *  the orchestrator's own (filehelper) task, which only takes the default. */
-function resolveTemplate({ dataDir, contact = null, agentHarness = null } = {}) {
-  const settings = dataDir ? loadSettings(dataDir) : { default: null, contacts: {} }
-  let value = null
-  let source = null
-  if (contact && Object.prototype.hasOwnProperty.call(settings.contacts, contact)) {
-    value = settings.contacts[contact]; source = 'contact'
-  } else if (settings.default) {
-    value = settings.default; source = 'default'
-  } else if (cleanTemplate(agentHarness)) {
-    value = cleanTemplate(agentHarness); source = 'agent'
-  } else {
-    value = 'pi'; source = 'builtin'
+ *  `harness` after any `--harness` flag was applied; `agentCli` its `cli:`
+ *  key. `contact` is null for the orchestrator's own (filehelper) task,
+ *  which has no per-chat choice. */
+function resolveTemplate({ dataDir, contact = null, agentHarness = null, agentCli = null } = {}) {
+  const settings = dataDir ? loadSettings(dataDir) : { default: null, contacts: {}, templates: {} }
+  const missing = []
+  const candidates = [
+    ['contact', contact && has(settings.contacts, contact) ? settings.contacts[contact] : null],
+    ['agent-cli', cleanTemplate(agentCli)],
+    ['default', settings.default],
+  ]
+  for (const [source, value] of candidates) {
+    if (!value) continue
+    const found = lookup(value, settings.templates)
+    if (found) return { value, source, missing, ...found }
+    missing.push(value)
   }
-  return {
-    value,
-    source,
-    builtin: Object.prototype.hasOwnProperty.call(BUILTIN_TEMPLATES, value) ? value : null,
-    template: expandTemplate(value),
+  // Legacy harness: any custom shell line passed through, as before.
+  const harness = cleanTemplate(agentHarness)
+  if (harness) {
+    const found = lookup(harness, settings.templates) || { builtin: null, named: null, template: harness }
+    return { value: harness, source: 'agent', missing, ...found }
   }
+  return { value: 'pi', source: 'builtin', missing, builtin: 'pi', named: null, template: BUILTIN_TEMPLATES.pi }
+}
+
+/** Short display name of a resolved template. */
+function displayName(resolved) {
+  return resolved.builtin || resolved.named || 'custom'
 }
 
 /** True when the effective template is Codex (required by resident mode). */
@@ -144,10 +188,29 @@ function validateTemplate(value) {
   if (!trimmed) return null
   if (trimmed.length > MAX_TEMPLATE) throw new Error('命令行模板不能超过 4096 个字符')
   if (/[\u0000-\u001f\u007f]/.test(trimmed)) throw new Error('命令行模板只能是一行，不能包含换行或控制字符')
-  if (!BUILTIN_TEMPLATES[trimmed] && !/\{task(-path)?\}/.test(trimmed)) {
+  if (!has(BUILTIN_TEMPLATES, trimmed) && !isLine(trimmed)) {
     throw new Error('自定义模板必须包含 {task} 或 {task-path}，否则 CLI 拿不到消息')
   }
   return trimmed
+}
+
+/** A choice for the default or a chat: a known name, or an inline line. */
+function validateChoice(value, templates) {
+  if (value === null || value === undefined || (typeof value === 'string' && !value.trim())) return null
+  if (typeof value === 'string' && isName(value.trim()) && !isLine(value)) {
+    const name = value.trim()
+    if (has(BUILTIN_TEMPLATES, name) || has(templates, name)) return name
+    throw new Error('没有名为「' + name + '」的命令行模板')
+  }
+  return validateTemplate(value)
+}
+
+/** Where a named template is in use (the default and chats). */
+function usesOf(settings, name) {
+  const uses = []
+  if (settings.default === name) uses.push('全局默认')
+  for (const [chat, value] of Object.entries(settings.contacts)) if (value === name) uses.push(chat)
+  return uses
 }
 
 function writeAtomic(target, content) {
@@ -162,22 +225,41 @@ function writeAtomic(target, content) {
   }
 }
 
-/** Set (or clear, with an empty template) the global default or one chat's
- *  template. `expectedRevision`, when given, must match the file as read. */
-function saveTemplate(dataDir, { scope, context = null, template = null, expectedRevision } = {}) {
-  if (!['default', 'contact'].includes(scope)) throw new Error('不支持的范围')
+/** Change one setting and write the file.
+ *  - scope 'default':  set or clear (empty) the global default
+ *  - scope 'contact':  set or clear one chat's choice (`context` = chat name)
+ *  - scope 'template': define, replace or delete (empty) the template `name`
+ *  A choice is a built-in or defined name, or an inline line with {task} or
+ *  {task-path}. `expectedRevision`, when given, must match the file as read. */
+function saveTemplate(dataDir, { scope, context = null, name = null, template = null, expectedRevision } = {}) {
+  if (!['default', 'contact', 'template'].includes(scope)) throw new Error('不支持的范围')
   const { text, settings } = readRaw(dataDir)
   if (expectedRevision !== undefined && expectedRevision !== revision(text)) {
     throw new Error('命令行设置已被修改，请重新读取后再保存')
   }
-  const value = validateTemplate(template)
-  if (scope === 'default') settings.default = value
-  else {
-    if (typeof context !== 'string' || !context.trim()) throw new Error('请先选择联系人或群')
-    if (value) settings.contacts[context] = value
-    else delete settings.contacts[context]
+  if (scope === 'template') {
+    const key = typeof name === 'string' ? name.trim() : ''
+    if (!isName(key)) throw new Error('模板名称只能用字母、数字、_ . -，最多 40 个字符')
+    if (has(BUILTIN_TEMPLATES, key)) throw new Error('「' + key + '」是内置模板名，请换一个名称')
+    const line = validateTemplate(template)
+    if (line && !isLine(line)) throw new Error('命名模板必须是一行包含 {task} 或 {task-path} 的命令')
+    if (line) settings.templates[key] = line
+    else {
+      const uses = usesOf(settings, key)
+      if (uses.length) throw new Error('模板「' + key + '」正在被使用：' + uses.join('、') + '。请先改掉再删除')
+      delete settings.templates[key]
+    }
+  } else {
+    const value = validateChoice(template, settings.templates)
+    if (scope === 'default') settings.default = value
+    else {
+      if (typeof context !== 'string' || !context.trim()) throw new Error('请先选择联系人或群')
+      if (value) settings.contacts[context] = value
+      else delete settings.contacts[context]
+    }
   }
   const out = {}
+  if (Object.keys(settings.templates).length) out.templates = settings.templates
   if (settings.default) out.default = settings.default
   if (Object.keys(settings.contacts).length) out.contacts = settings.contacts
   const next = JSON.stringify(out, null, 2) + '\n'
@@ -217,6 +299,6 @@ function detectClis(envPath = process.env.PATH || '') {
 
 module.exports = {
   FILE_NAME, BUILTIN_TEMPLATES, KNOWN_CLIS, PLACEHOLDERS,
-  loadSettings, readRaw, resolveTemplate, expandTemplate, isCodex,
-  validateTemplate, saveTemplate, detectClis, findOnPath, revision,
+  loadSettings, readRaw, resolveTemplate, expandTemplate, lookup, displayName, isCodex,
+  isName, isLine, validateTemplate, validateChoice, saveTemplate, detectClis, findOnPath, revision,
 }

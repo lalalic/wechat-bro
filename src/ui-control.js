@@ -108,6 +108,41 @@ function zhError(message) {
   return text
 }
 
+/** Chats seen in the local message log, newest first. WeChat Web only loads
+ *  groups that are saved to contacts or in the recent chat list, so active
+ *  groups (and some contacts) can be missing from its contact list. */
+function recentChats(dataDir, { maxBytes = 4 * 1024 * 1024, limit = 80 } = {}) {
+  const file = path.join(dataDir, 'messages.jsonl')
+  let text = ''
+  try {
+    const fd = fs.openSync(file, 'r')
+    try {
+      const size = fs.fstatSync(fd).size
+      const length = Math.min(size, maxBytes)
+      const buffer = Buffer.alloc(length)
+      fs.readSync(fd, buffer, 0, length, size - length)
+      text = buffer.toString('utf8')
+    } finally { fs.closeSync(fd) }
+  } catch { return [] }
+  const seen = new Map()
+  const lines = text.split('\n')
+  for (let i = lines.length - 1; i >= 0 && seen.size < limit; i--) {
+    const line = lines[i]
+    if (!line || line[0] !== '{') continue
+    let entry
+    try { entry = JSON.parse(line) } catch { continue }
+    const data = entry && (entry.data || entry)
+    if (!data || typeof data !== 'object') continue
+    const name = data.from === 'me' ? data.to : data.from
+    if (typeof name !== 'string' || !name || name === 'me' || name === 'filehelper' || name === 'unknown' || name.length > 160) continue
+    const isRoom = data.MMIsChatRoom === true || typeof data.sender === 'string'
+    const prior = seen.get(name)
+    if (!prior) seen.set(name, { name, isRoom })
+    else if (isRoom) prior.isRoom = true
+  }
+  return [...seen.values()]
+}
+
 function createUiController({
   dataDir = process.env.WECHAT_BRO_DATA_DIR || path.join(os.homedir(), '.wechat-bro'),
   port = 9231,
@@ -160,15 +195,35 @@ function createUiController({
         send({ cmd: 'contacts' }),
         send({ cmd: 'rooms' }),
       ])
-      const agentList = agents().map(({ data }) => ({
-        name: data.name, type: data.type || 'contact',
+      const loadedAgents = agents()
+      const agentList = loadedAgents.map(({ data }) => ({
+        name: data.name, type: data.type || 'contact', cli: typeof data.cli === 'string' ? data.cli : null,
       }))
+      const contactNames = contacts.status === 'fulfilled' ? extractNameList(contacts.value) : []
+      const roomNames = rooms.status === 'fulfilled' ? extractNameList(rooms.value) : []
+      const known = new Set([...contactNames, ...roomNames, 'me', 'filehelper'])
+      const orchestratorStatus = status.status === 'fulfilled' ? status.value.orchestrator : null
+      // Chats WeChat Web has not loaded but that are watched, routed or active.
+      const extra = new Map()
+      for (const item of recentChats(dataDir)) if (!known.has(item.name)) extra.set(item.name, item)
+      for (const { data } of loadedAgents) {
+        for (const key of ['contacts', 'contacts-assistant']) {
+          const list = Array.isArray(data[key]) ? data[key] : (typeof data[key] === 'string' && data[key] ? [data[key]] : [])
+          for (const name of list) {
+            if (typeof name === 'string' && !known.has(name) && !extra.has(name)) extra.set(name, { name, isRoom: data.type === 'room' })
+          }
+        }
+      }
+      for (const item of (orchestratorStatus && orchestratorStatus.contexts) || []) {
+        if (item.context && !known.has(item.context) && !extra.has(item.context)) extra.set(item.context, { name: item.context, isRoom: false })
+      }
+      const cliStatus = orchestratorStatus && orchestratorStatus.cli
       return {
         orchestrator: status.status === 'fulfilled' && status.value.orchestrator ? {
           contexts: (status.value.orchestrator.contexts || []).map(item => ({
             context: item.context, state: item.state, watching: !!item.watching,
             agent: item.agent || null, mode: item.mode || null,
-            cli: item.cli ? { name: item.cli.name, source: item.cli.source } : null,
+            cli: item.cli ? { name: item.cli.name, source: item.cli.source, missing: item.cli.missing || [] } : null,
           })),
         } : null,
         statusError: status.status === 'rejected' ? status.reason.message : null,
@@ -176,8 +231,13 @@ function createUiController({
           connected: !!status.value.daemon.connected, healthy: !!status.value.daemon.healthy,
           loggedIn: !!status.value.daemon.loggedIn,
         } : null,
-        contacts: contacts.status === 'fulfilled' ? extractNameList(contacts.value) : [],
-        rooms: rooms.status === 'fulfilled' ? extractNameList(rooms.value) : [],
+        contacts: contactNames,
+        rooms: roomNames,
+        unloaded: [...extra.values()],
+        cliDefault: cliStatus && cliStatus.default ? {
+          name: cliStatus.default.name, source: cliStatus.default.source,
+          startHarness: cliStatus.startHarness || null,
+        } : null,
         agents: agentList,
       }
     }
@@ -224,6 +284,16 @@ function createUiController({
       // existing, validated orchestration controls or filehelper workflow.
       for (const key of new Set([...Object.keys(previous), ...Object.keys(next.data)])) {
         if (key === 'description') continue
+        if (key === 'cli') {
+          // An agent may name a CLI template; it must exist (or be removed).
+          const value = next.data.cli
+          if (value === undefined || value === '') continue
+          const { settings } = cliTemplates.readRaw(dataDir)
+          if (typeof value !== 'string' || !cliTemplates.lookup(value, settings.templates) || cliTemplates.isLine(value)) {
+            throw new Error('cli 必须是已有命令行模板的名称（内置或在「命令行」页命名的）')
+          }
+          continue
+        }
         if (JSON.stringify(previous[key]) !== JSON.stringify(next.data[key])) {
           throw new Error('Agent 字段 ' + key + ' 在这里只读；路由请在「聊天」页调整，命令行请在「命令行」页设置')
         }
@@ -248,13 +318,14 @@ function createUiController({
         revision: cliTemplates.revision(text),
         default: settings.default,
         contacts: settings.contacts,
+        templates: settings.templates,
         detected: detect().map(item => ({ name: item.name, builtin: item.builtin, installed: item.installed, template: item.template })),
         builtins: cliTemplates.BUILTIN_TEMPLATES,
         placeholders: cliTemplates.PLACEHOLDERS,
       }
     }
     if (req.action === 'cli-save') {
-      if (!['default', 'contact'].includes(req.scope)) throw new Error('不支持的范围')
+      if (!['default', 'contact', 'template'].includes(req.scope)) throw new Error('不支持的范围')
       let context = null
       if (req.scope === 'contact') {
         context = requireName(req.context, '联系人或群')
@@ -263,12 +334,13 @@ function createUiController({
       if (typeof req.revision !== 'string') throw new Error('请先读取命令行设置')
       forbidSymlinks(path.join(dataDir, cliTemplates.FILE_NAME), dataDir)
       const saved = cliTemplates.saveTemplate(dataDir, {
-        scope: req.scope, context, template: req.template, expectedRevision: req.revision,
+        scope: req.scope, context, name: typeof req.name === 'string' ? req.name : null,
+        template: req.template, expectedRevision: req.revision,
       })
-      return { revision: saved.revision, default: saved.settings.default, contacts: saved.settings.contacts }
+      return { revision: saved.revision, default: saved.settings.default, contacts: saved.settings.contacts, templates: saved.settings.templates }
     }
     throw new Error('不支持的界面操作')
   }
   return { handle: req => handle(req).catch(error => { throw new Error(zhError(error.message)) }) }
 }
-module.exports = { createUiController, daemonRequest, revision, zhError }
+module.exports = { createUiController, daemonRequest, revision, zhError, recentChats }
