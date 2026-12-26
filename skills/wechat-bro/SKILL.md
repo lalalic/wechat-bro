@@ -25,7 +25,7 @@ requires:
 npx wechat-bro start --harness codex     # 前台运行；长期运行用 Setup 注册服务
 ```
 
-一个进程包含微信连接（daemon）和 orchestrator。`--harness` 用当前 session 的 AI：`codex`、`claude`、`copilot` 或 `pi`，会覆盖所有 agent 的配置。
+一个进程包含微信连接（daemon）和 orchestrator。`--harness` 用当前 session 的 AI：`codex`、`claude`、`copilot` 或 `pi`，会覆盖所有 agent 的配置。主人可在微信网页「AI 助手 → 命令行」页设置全局默认和每个聊天的命令行模板（`~/.wechat-bro/cli-templates.json`），它们优先于 `--harness`，见 [协议参考](references/protocol.md)。
 
 ### 多个微信账号
 
