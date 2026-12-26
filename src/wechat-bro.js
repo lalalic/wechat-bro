@@ -1061,6 +1061,7 @@
 
       glueToAngular()
       hookMessageEvents()
+      hookChatListMemory()
       installLoginPropertyTrap()
       installLogoutMethodTrap()
       watchScanReactive()
@@ -1683,6 +1684,7 @@
               total: total,
               elapsedMs: Date.now() - startTime,
             })
+            restoreChatList()
           }
         }
       } catch (e) {
@@ -1929,6 +1931,125 @@
     }
   }
   window.WechatyBro._onMessageAdded = onMessageAdded
+
+  // ==========================================================================
+  // Conversation list memory.
+  // WeChat Web builds its full chat list once, from the phone's SYNC_CONV
+  // status notify (chatFactory.initChatList) right after a QR login. A page
+  // reload — every service restart reloads the tab — re-runs webwxinit, which
+  // returns only the ~10 most recent chats, so the list shrinks to those.
+  // Remember the chat UserNames of this login (stable within one web
+  // session) in localStorage, and after a reload hand the missing ones back to
+  // WeChat's own initChatList(), which also batch-loads missing groups.
+  // Only the local list is touched: nothing is sent or marked read.
+  // ==========================================================================
+  var CHAT_LIST_KEY = 'wechatBroChatList'
+  var CHAT_LIST_MAX = 500
+  var _chatListIds = null
+  var _chatListSaveTimer = null
+
+  function chatListSelf() {
+    try { return (WechatyBro.glue.accountFactory && WechatyBro.glue.accountFactory.getUserName()) || '' } catch (e) { return '' }
+  }
+  function readChatListMemory() {
+    try {
+      var v = JSON.parse(window.localStorage.getItem(CHAT_LIST_KEY) || 'null')
+      return v && typeof v.self === 'string' && Array.isArray(v.ids) ? v : null
+    } catch (e) { return null }
+  }
+  var _chatListOwner = null
+  /** This login's remembered ids; reloaded whenever the logged-in user changes. */
+  function chatListIds() {
+    var self = chatListSelf()
+    if (_chatListIds && _chatListOwner === self) return _chatListIds
+    var prior = readChatListMemory()
+    _chatListOwner = self
+    _chatListIds = prior && self && prior.self === self ? prior.ids.slice(0, CHAT_LIST_MAX) : []
+    return _chatListIds
+  }
+  function saveChatListSoon() {
+    if (_chatListSaveTimer) return
+    _chatListSaveTimer = setTimeout(function () {
+      _chatListSaveTimer = null
+      var self = chatListSelf()
+      if (!self) return
+      try {
+        window.localStorage.setItem(CHAT_LIST_KEY, JSON.stringify({ self: self, at: Date.now(), ids: chatListIds().slice(0, CHAT_LIST_MAX) }))
+      } catch (e) { log('chat list memory save failed:', e.message) }
+    }, 1000)
+  }
+  function rememberChat(id, front) {
+    var self = chatListSelf()
+    if (!self || typeof id !== 'string' || !id || id === self) return
+    var ids = chatListIds()
+    var at = ids.indexOf(id)
+    if (at !== -1) { if (!front) return; ids.splice(at, 1) }
+    if (front) ids.unshift(id)
+    else ids.push(id)
+    if (ids.length > CHAT_LIST_MAX) ids.length = CHAT_LIST_MAX
+    saveChatListSoon()
+  }
+  // Same peer rule as chatFactory.addChatList.
+  function chatPeer(entry) {
+    if (!entry) return ''
+    if (entry.UserName) return entry.UserName
+    var self = chatListSelf()
+    return entry.FromUserName === self ? entry.ToUserName : entry.FromUserName
+  }
+  function hookChatListMemory() {
+    var chat = WechatyBro.glue.chatFactory
+    if (!chat || typeof chat.initChatList !== 'function' || typeof chat.addChatList !== 'function') return false
+    // Idempotent across re-injection: wrap WeChat's original functions once.
+    var origInit = chat.initChatList.__wbOriginal || chat.initChatList
+    var origAdd = chat.addChatList.__wbOriginal || chat.addChatList
+    var wrappedInit = function (list) {
+      var result = origInit.apply(this, arguments)
+      try {
+        var ids = String(list || '').split(',').filter(Boolean)
+        if (!wrappedInit._restoring) log('initChatList: ' + ids.length + ' chats')
+        ids.forEach(function (id) { rememberChat(id, false) })
+      } catch (e) {}
+      return result
+    }
+    wrappedInit.__wbOriginal = origInit
+    var wrappedAdd = function (entries) {
+      var result = origAdd.apply(this, arguments)
+      try {
+        var list = Array.isArray(entries) ? entries : (entries ? [entries] : [])
+        // WeChat unshifts each entry in order, so the last one ends up first.
+        list.forEach(function (entry) { rememberChat(chatPeer(entry), true) })
+      } catch (e) {}
+      return result
+    }
+    wrappedAdd.__wbOriginal = origAdd
+    chat.initChatList = wrappedInit
+    chat.addChatList = wrappedAdd
+    addCleanup(function () {
+      if (chat.initChatList === wrappedInit) chat.initChatList = origInit
+      if (chat.addChatList === wrappedAdd) chat.addChatList = origAdd
+    })
+    WechatyBro._chatListInit = wrappedInit
+    return true
+  }
+  /** After a reload, give WeChat back the chats this login had. */
+  function restoreChatList() {
+    try {
+      var self = chatListSelf()
+      var prior = readChatListMemory()
+      if (!self || !prior || prior.self !== self || !prior.ids.length) return 0
+      var chat = WechatyBro.glue.chatFactory
+      var init = WechatyBro._chatListInit || chat.initChatList
+      init._restoring = true
+      try { init.call(chat, prior.ids.join(',')) } finally { init._restoring = false }
+      log('chat list restored from memory: ' + prior.ids.length + ' chats')
+      return prior.ids.length
+    } catch (e) {
+      log('chat list restore failed:', e.message)
+      return 0
+    }
+  }
+  window.WechatyBro._restoreChatList = restoreChatList
+  window.WechatyBro._hookChatListMemory = hookChatListMemory
 
   function hookMessageEvents() {
     var rootScope = WechatyBro.glue.rootScope
