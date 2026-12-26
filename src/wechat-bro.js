@@ -1789,6 +1789,147 @@
     WechatyBro.emit('message:' + typeName, data)
   }
 
+  /** Handler for Angular's message:add:success.
+   *
+   *  `liveData` is WeChat's OWN message object. For a message the owner types
+   *  in the WeChat Web UI, Angular fires this event from appendMessage()
+   *  BEFORE sendMessage() serializes it for webwxsendmsg, so any change made
+   *  here goes over the wire: deleting FromUserName/ToUserName made every
+   *  native UI send fail (BaseResponse.Ret 1, message marked failed), and the
+   *  room/mention rewrites changed what WeChat displayed. Never mutate it —
+   *  annotate and emit a shallow copy instead. */
+  function onMessageAdded(event, liveData) {
+    // Suppress ordinary app/system/recalled wire noise and tracked AI media
+    // before downloads or event emission can reach Node.
+    if (!WechatyBro._shouldEmitMessage(liveData)) return
+    var data = {}
+    for (var key in liveData) {
+      if (Object.prototype.hasOwnProperty.call(liveData, key)) data[key] = liveData[key]
+    }
+    data.from = WechatyBro._eventContactName(data.FromUserName)
+    data.to = WechatyBro._eventContactName(data.ToUserName)
+
+    // Room messages: FromUserName is the room, actual sender is in Content prefix
+    if (data.FromUserName && data.FromUserName.startsWith('@@') && data.Content) {
+      var match = data.Content.match(/^(@[a-f0-9]+):\n([\s\S]*)/)
+      if (match) {
+        data.sender = WechatyBro._eventContactName(match[1])
+        data.Content = match[2]
+      }
+
+      // Parse @mentions from Content: @Name\u2005
+      var mentionRe = /@([^\u2005@]+)\u2005/g
+      var mentionMatch
+      var mentions = []
+      while ((mentionMatch = mentionRe.exec(data.Content)) !== null) {
+        mentions.push(mentionMatch[1])
+      }
+      if (mentions.length) {
+        try {
+          var injector = angular.element(document).injector()
+          var contactFactory = injector.get('contactFactory')
+          var room = contactFactory.getContact(data.FromUserName)
+          var selfUserName = getUserName()
+          var selfNickName = ''
+          try {
+            var selfContact = contactFactory.getContact(selfUserName)
+            selfNickName = cleanName(selfContact && selfContact.NickName) || ''
+          } catch (e) {}
+          data.mentions = []
+          data.mentionMe = false
+          var members = (room && room.MemberList) || []
+          for (var mi = 0; mi < mentions.length; mi++) {
+            var mName = mentions[mi]
+            // Search room members by DisplayName (room alias) or NickName.
+            var resolvedUN = null
+            var memberMatch = null
+            for (var ri = 0; ri < members.length; ri++) {
+              var dn = cleanName(members[ri].DisplayName)
+              var nn = cleanName(members[ri].NickName)
+              if ((dn && dn === mName) || (nn && nn === mName)) {
+                resolvedUN = members[ri].UserName
+                memberMatch = members[ri]
+                break
+              }
+            }
+            if (!resolvedUN) {
+              // Fallback: try full contact lookup by NickName
+              var full = contactFactory.getContact(mName)
+              if (full && full.UserName) {
+                resolvedUN = full.UserName
+                memberMatch = full
+              }
+            }
+            if (resolvedUN) {
+              if (resolvedUN === selfUserName) data.mentionMe = true
+              // Resolve to universal contact name (friend name or global nick).
+              var contactName = WechatyBro._memberContactName(memberMatch, contactFactory) || mName
+              data.mentions.push(contactName)
+              // Rewrite WeChat wire format @<alias>\u2005 → agent format @"<contactName>"
+              // so the agent sees the same name it would use to address them.
+              data.Content = data.Content.split('@' + mName + '\u2005').join('@"' + contactName + '"')
+            } else {
+              // Unresolved — keep original text & name as-is.
+              data.mentions.push(mName)
+            }
+          }
+        } catch (e) {
+          log('mention parse error:', e.message)
+        }
+      }
+    }
+
+    if (data.MsgType === 34 && data.MsgId) {
+      WechatyBro.downloadVoice(data.MsgId, function (base64Audio) {
+        data.voiceBase64 = base64Audio
+        data.voiceLength = data.VoiceLength || 0
+        emitTypedMessage(data)
+      })
+    } else if (data.MsgType === 3 && data.MsgId) {
+      WechatyBro.downloadImage(data.MsgId, function (base64Img) {
+        data.imageBase64 = base64Img
+        emitTypedMessage(data)
+      })
+    } else if ((data.MsgType === 43 || data.MsgType === 62) && data.MsgId) {
+      // video / microvideo → download so cli can persist to disk
+      WechatyBro.downloadVideo(data.MsgId, function (base64Video) {
+        data.videoBase64 = base64Video
+        emitTypedMessage(data)
+      })
+    } else if (data.MsgType === 47) {
+      // Emoticon: expose the emoji CDN url (gif/mp4) from the message XML
+      try {
+        var urlMatch = unescapeContent(data.Content).match(/cdnurl="([^"]+)"/)
+        if (urlMatch) data.emojiUrl = urlMatch[1]
+      } catch (e) {}
+      emitTypedMessage(data)
+    } else if (data.MsgType === 48) {
+      // Location: distill XML attrs into a readable "label (poiname)"
+      try {
+        var locXml = unescapeContent(data.Content)
+        var poiname = '', label = ''
+        var locMatch = locXml.match(/<location[^>]*poiname="([^"]*)"[^>]*label="([^"]*)"/)
+        if (locMatch) { poiname = locMatch[1]; label = locMatch[2] }
+        else if ((locMatch = locXml.match(/<location[^>]*label="([^"]*)"[^>]*poiname="([^"]*)"/))) {
+          label = locMatch[1]; poiname = locMatch[2]
+        }
+        if (poiname || label) {
+          data.location = label && poiname && label !== poiname ? label + ' (' + poiname + ')' : (label || poiname)
+        }
+      } catch (e) {}
+      emitTypedMessage(data)
+    } else if (data.MsgType === 42) {
+      // Contact card: expose the shared contact's display name
+      try {
+        data.cardName = (data.RecommendInfo && data.RecommendInfo.NickName) || ''
+      } catch (e) {}
+      emitTypedMessage(data)
+    } else {
+      emitTypedMessage(data)
+    }
+  }
+  window.WechatyBro._onMessageAdded = onMessageAdded
+
   function hookMessageEvents() {
     var rootScope = WechatyBro.glue.rootScope
     if (!rootScope) {
@@ -1796,132 +1937,7 @@
       return false
     }
 
-    var off = rootScope.$on('message:add:success', function (event, data) {
-      // Suppress ordinary app/system/recalled wire noise and tracked AI media
-      // before downloads or event emission can reach Node.
-      if (!WechatyBro._shouldEmitMessage(data)) return
-      data.from = WechatyBro._eventContactName(data.FromUserName)
-      data.to = WechatyBro._eventContactName(data.ToUserName)
-
-      // Room messages: FromUserName is the room, actual sender is in Content prefix
-      if (data.FromUserName && data.FromUserName.startsWith('@@') && data.Content) {
-        var match = data.Content.match(/^(@[a-f0-9]+):\n([\s\S]*)/)
-        if (match) {
-          data.sender = WechatyBro._eventContactName(match[1])
-          data.Content = match[2]
-        }
-
-        // Parse @mentions from Content: @Name\u2005
-        var mentionRe = /@([^\u2005@]+)\u2005/g
-        var mentionMatch
-        var mentions = []
-        while ((mentionMatch = mentionRe.exec(data.Content)) !== null) {
-          mentions.push(mentionMatch[1])
-        }
-        if (mentions.length) {
-          try {
-            var injector = angular.element(document).injector()
-            var contactFactory = injector.get('contactFactory')
-            var room = contactFactory.getContact(data.FromUserName)
-            var selfUserName = getUserName()
-            var selfNickName = ''
-            try {
-              var selfContact = contactFactory.getContact(selfUserName)
-              selfNickName = cleanName(selfContact && selfContact.NickName) || ''
-            } catch (e) {}
-            data.mentions = []
-            data.mentionMe = false
-            var members = (room && room.MemberList) || []
-            for (var mi = 0; mi < mentions.length; mi++) {
-              var mName = mentions[mi]
-              // Search room members by DisplayName (room alias) or NickName.
-              var resolvedUN = null
-              var memberMatch = null
-              for (var ri = 0; ri < members.length; ri++) {
-                var dn = cleanName(members[ri].DisplayName)
-                var nn = cleanName(members[ri].NickName)
-                if ((dn && dn === mName) || (nn && nn === mName)) {
-                  resolvedUN = members[ri].UserName
-                  memberMatch = members[ri]
-                  break
-                }
-              }
-              if (!resolvedUN) {
-                // Fallback: try full contact lookup by NickName
-                var full = contactFactory.getContact(mName)
-                if (full && full.UserName) {
-                  resolvedUN = full.UserName
-                  memberMatch = full
-                }
-              }
-              if (resolvedUN) {
-                if (resolvedUN === selfUserName) data.mentionMe = true
-                // Resolve to universal contact name (friend name or global nick).
-                var contactName = WechatyBro._memberContactName(memberMatch, contactFactory) || mName
-                data.mentions.push(contactName)
-                // Rewrite WeChat wire format @<alias>\u2005 → agent format @"<contactName>"
-                // so the agent sees the same name it would use to address them.
-                data.Content = data.Content.split('@' + mName + '\u2005').join('@"' + contactName + '"')
-              } else {
-                // Unresolved — keep original text & name as-is.
-                data.mentions.push(mName)
-              }
-            }
-          } catch (e) {
-            log('mention parse error:', e.message)
-          }
-        }
-      }
-
-      if (data.MsgType === 34 && data.MsgId) {
-        WechatyBro.downloadVoice(data.MsgId, function (base64Audio) {
-          data.voiceBase64 = base64Audio
-          data.voiceLength = data.VoiceLength || 0
-          emitTypedMessage(data)
-        })
-      } else if (data.MsgType === 3 && data.MsgId) {
-        WechatyBro.downloadImage(data.MsgId, function (base64Img) {
-          data.imageBase64 = base64Img
-          emitTypedMessage(data)
-        })
-      } else if ((data.MsgType === 43 || data.MsgType === 62) && data.MsgId) {
-        // video / microvideo → download so cli can persist to disk
-        WechatyBro.downloadVideo(data.MsgId, function (base64Video) {
-          data.videoBase64 = base64Video
-          emitTypedMessage(data)
-        })
-      } else if (data.MsgType === 47) {
-        // Emoticon: expose the emoji CDN url (gif/mp4) from the message XML
-        try {
-          var urlMatch = unescapeContent(data.Content).match(/cdnurl="([^"]+)"/)
-          if (urlMatch) data.emojiUrl = urlMatch[1]
-        } catch (e) {}
-        emitTypedMessage(data)
-      } else if (data.MsgType === 48) {
-        // Location: distill XML attrs into a readable "label (poiname)"
-        try {
-          var locXml = unescapeContent(data.Content)
-          var poiname = '', label = ''
-          var locMatch = locXml.match(/<location[^>]*poiname="([^"]*)"[^>]*label="([^"]*)"/)
-          if (locMatch) { poiname = locMatch[1]; label = locMatch[2] }
-          else if ((locMatch = locXml.match(/<location[^>]*label="([^"]*)"[^>]*poiname="([^"]*)"/))) {
-            label = locMatch[1]; poiname = locMatch[2]
-          }
-          if (poiname || label) {
-            data.location = label && poiname && label !== poiname ? label + ' (' + poiname + ')' : (label || poiname)
-          }
-        } catch (e) {}
-        emitTypedMessage(data)
-      } else if (data.MsgType === 42) {
-        // Contact card: expose the shared contact's display name
-        try {
-          data.cardName = (data.RecommendInfo && data.RecommendInfo.NickName) || ''
-        } catch (e) {}
-        emitTypedMessage(data)
-      } else {
-        emitTypedMessage(data)
-      }
-    })
+    var off = rootScope.$on('message:add:success', onMessageAdded)
     addCleanup(off)
     return true
   }
